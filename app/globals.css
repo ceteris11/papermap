@@ -39,9 +39,10 @@ button { color: inherit; }
 .rail-nav button { position: relative; border: 0; background: transparent; border-radius: 11px; width: 42px; height: 42px; cursor: pointer; display: grid; place-items: center; }
 .rail-nav button:hover { background: rgba(255,255,255,.07); }
 .rail-nav button.active { background: rgba(255,255,255,.12); }
+.rail-nav button.scope-active { background: rgba(96,110,220,.2); box-shadow: inset 0 0 0 1px rgba(135,145,239,.24); }
 .rail-nav button.active::before { content: ""; position: absolute; left: -13px; height: 20px; width: 3px; border-radius: 0 4px 4px 0; background: #8791ef; }
 .nav-glyph { position: relative; display: block; width: 20px; height: 20px; opacity: .66; }
-.active .nav-glyph { opacity: 1; }
+.active .nav-glyph, .scope-active .nav-glyph { opacity: 1; }
 .graph-glyph::before, .graph-glyph::after { content: ""; position: absolute; border-radius: 50%; width: 6px; height: 6px; border: 1.5px solid currentColor; }
 .graph-glyph::before { left: 1px; top: 2px; box-shadow: 11px 4px 0 -1.5px #20231f, 11px 4px 0 0 currentColor, 4px 12px 0 -1.5px #20231f, 4px 12px 0 0 currentColor; }
 .graph-glyph::after { width: 14px; height: 1px; border: 0; background: currentColor; top: 8px; left: 4px; transform: rotate(21deg); box-shadow: -3px 6px 0 currentColor; }
@@ -102,14 +103,22 @@ button { color: inherit; }
 .graph-toolbar button { width: 30px; height: 30px; border: 0; background: transparent; cursor: pointer; color: #666963; }
 .graph-toolbar button:hover { background: #f2f2ef; }
 .graph-toolbar span { font-family: var(--font-geist-mono), monospace; font-size: 8px; color: #8f918b; min-width: 34px; text-align: center; }
+.citation-legend { position: absolute; top: 14px; right: 14px; z-index: 12; min-width: 178px; padding: 10px 12px; background: rgba(255,255,255,.96); border: 1px solid #dedfda; border-radius: 9px; box-shadow: 0 4px 18px rgba(43,45,41,.08); display: grid; gap: 3px; }
+.citation-legend > span { display: flex; align-items: center; gap: 5px; color: #92958e; font-size: 7px; font-weight: 700; letter-spacing: .08em; }
+.citation-legend > span i { width: 5px; height: 5px; border-radius: 50%; background: #5967d8; }
+.citation-legend strong { font-family: Georgia, "Times New Roman", serif; font-size: 11px; font-weight: 600; }
+.citation-legend strong b { color: #5967d8; padding: 0 5px; font-family: var(--font-geist-sans); font-size: 13px; }
+.citation-legend small { color: #8b8e87; font-size: 8px; }
 .era-label { position: absolute; top: 19px; color: #a9aba5; font-size: 8px; font-weight: 650; letter-spacing: .1em; }
 .era-one { left: 65px; }
 .era-two { left: 370px; }
 .era-three { left: 679px; }
 
-.citation-edge { position: absolute; z-index: 1; height: 1px; border-top: 1px solid #cfd1cc; transform-origin: left center; opacity: .8; transition: border-color .2s, opacity .2s; }
-.citation-edge::after { content: ""; position: absolute; right: 0; top: -4px; width: 0; height: 0; border-left: 6px solid #cfd1cc; border-top: 3.5px solid transparent; border-bottom: 3.5px solid transparent; }
-.citation-edge.is-active { border-color: #7681dc; opacity: 1; z-index: 2; }
+.citation-edge { position: absolute; z-index: 1; height: 1px; border-top: 1.5px solid #bfc2bb; transform-origin: left center; opacity: .9; transition: border-color .2s, opacity .2s; }
+.citation-edge::before { content: ""; position: absolute; left: -3px; top: -3.5px; width: 6px; height: 6px; border-radius: 50%; background: #bfc2bb; }
+.citation-edge::after { content: ""; position: absolute; right: -1px; top: -5px; width: 0; height: 0; border-left: 8px solid #aeb1aa; border-top: 4.5px solid transparent; border-bottom: 4.5px solid transparent; }
+.citation-edge.is-active { border-color: #6572db; opacity: 1; z-index: 2; }
+.citation-edge.is-active::before { background: #6572db; }
 .citation-edge.is-active::after { border-left-color: #7681dc; }
 
 .paper-node { --node-accent: #5967d8; position: absolute; z-index: 3; width: 182px; min-height: 103px; text-align: left; padding: 13px 14px 12px; background: rgba(255,255,255,.97); border: 1px solid #dadcd6; border-radius: 9px; box-shadow: 0 5px 15px rgba(38,41,36,.055); cursor: pointer; transition: transform .16s ease, box-shadow .16s ease, border-color .16s, opacity .2s; }

@@ -235,19 +235,32 @@ function CitationEdge({ edge, papers, selectedId }: { edge: Edge; papers: Paper[
   const to = papers.find((paper) => paper.id === edge.to);
   if (!from || !to) return null;
 
-  const x1 = from.x + 91;
-  const y1 = from.y + 52;
-  const x2 = to.x + 91;
-  const y2 = to.y + 52;
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const length = Math.sqrt(dx * dx + dy * dy);
+  const fromCenterX = from.x + 91;
+  const fromCenterY = from.y + 52;
+  const toCenterX = to.x + 91;
+  const toCenterY = to.y + 52;
+  const dx = toCenterX - fromCenterX;
+  const dy = toCenterY - fromCenterY;
+  const centerDistance = Math.sqrt(dx * dx + dy * dy);
+  const unitX = dx / centerDistance;
+  const unitY = dy / centerDistance;
+  const boundaryDistance = Math.min(
+    Math.abs(unitX) > 0.001 ? 91 / Math.abs(unitX) : Number.POSITIVE_INFINITY,
+    Math.abs(unitY) > 0.001 ? 52 / Math.abs(unitY) : Number.POSITIVE_INFINITY,
+  );
+  const startOffset = boundaryDistance + 3;
+  const endOffset = boundaryDistance + 11;
+  const x1 = fromCenterX + unitX * startOffset;
+  const y1 = fromCenterY + unitY * startOffset;
+  const length = Math.max(16, centerDistance - startOffset - endOffset);
   const angle = Math.atan2(dy, dx) * (180 / Math.PI);
   const active = edge.from === selectedId || edge.to === selectedId;
 
   return (
     <div
       className={`citation-edge ${active ? "is-active" : ""}`}
+      role="img"
+      aria-label={`${from.shortTitle}에서 ${to.shortTitle} 방향. ${to.shortTitle}이 ${from.shortTitle}을 인용함.`}
       style={{
         left: `${x1}px`,
         top: `${y1}px`,
@@ -330,7 +343,6 @@ export default function Home() {
   function changeScope(nextScope: string) {
     setScopeId(nextScope);
     setProjectMenuOpen(false);
-    if (nextScope === "all") setActiveView("library");
     const firstPaper = nextScope === "all" ? papers[0] : papers.find((paper) => paper.projectId === nextScope);
     if (firstPaper) setSelectedId(firstPaper.id);
     setDetailOpen(Boolean(firstPaper));
@@ -495,13 +507,13 @@ export default function Home() {
           <span />
         </button>
         <nav className="rail-nav">
-          <button className={activeView === "graph" && scopeId !== "all" ? "active" : ""} onClick={() => { if (scopeId === "all") changeScope(projects[0]?.id ?? "foundation"); setActiveView("graph"); }} aria-label="프로젝트 인용 그래프" title="프로젝트 인용 그래프">
+          <button className={activeView === "graph" ? "active" : ""} onClick={() => setActiveView("graph")} aria-label="인용 그래프" title="인용 그래프">
             <span className="nav-glyph graph-glyph" />
           </button>
-          <button className={activeView === "library" && scopeId !== "all" ? "active" : ""} onClick={() => setActiveView("library")} aria-label="프로젝트 논문 목록" title="프로젝트 논문 목록">
+          <button className={activeView === "library" ? "active" : ""} onClick={() => setActiveView("library")} aria-label="논문 목록" title="논문 목록">
             <span className="nav-glyph list-glyph" />
           </button>
-          <button className={scopeId === "all" ? "active" : ""} onClick={() => changeScope("all")} aria-label="전체 논문" title="전체 논문">
+          <button className={scopeId === "all" ? "scope-active" : ""} onClick={() => { changeScope("all"); setActiveView("graph"); }} aria-label="전체 논문 그래프" title="전체 논문 그래프">
             <span className="nav-glyph all-glyph" />
           </button>
         </nav>
@@ -543,8 +555,8 @@ export default function Home() {
           <section className="content-pane">
             <div className="content-header">
               <div>
-                <h1>{scopeId === "all" ? "All papers" : activeView === "graph" ? "Citation map" : "Project papers"}</h1>
-                <p>{scopeId === "all" ? "모든 프로젝트의 논문을 한곳에서 검색하고 관리하세요." : activeView === "graph" ? `${currentProject?.name ?? "이 프로젝트"} 안에서 아이디어가 이어지는 흐름을 탐색하세요.` : `${currentProject?.name ?? "이 프로젝트"}에 모아둔 논문을 한눈에 확인하세요.`}</p>
+                <h1>{scopeId === "all" ? activeView === "graph" ? "All papers · Citation map" : "All papers" : activeView === "graph" ? "Citation map" : "Project papers"}</h1>
+                <p>{scopeId === "all" ? activeView === "graph" ? "모든 프로젝트를 가로질러 논문이 인용되는 방향을 탐색하세요." : "모든 프로젝트의 논문을 한곳에서 검색하고 관리하세요." : activeView === "graph" ? `${currentProject?.name ?? "이 프로젝트"} 안에서 아이디어가 이어지는 흐름을 탐색하세요.` : `${currentProject?.name ?? "이 프로젝트"}에 모아둔 논문을 한눈에 확인하세요.`}</p>
               </div>
               <div className="map-stats">
                 <span>{scopedPapers.length} papers</span>
@@ -569,6 +581,11 @@ export default function Home() {
                   <button onClick={() => setZoom((value) => Math.max(0.7, value - 0.1))} aria-label="축소">−</button>
                   <button onClick={() => setZoom(1)} aria-label="크기 초기화">↗</button>
                 </div>
+                <div className="citation-legend" aria-label="인용 화살표 방향 설명">
+                  <span><i /> CITATION DIRECTION</span>
+                  <strong>Attention <b>→</b> BERT</strong>
+                  <small>BERT가 Attention을 인용</small>
+                </div>
                 <div className="graph-stage" style={{ transform: `scale(${zoom})` }}>
                   <div className="era-label era-one">FOUNDATIONS · 2014–2016</div>
                   <div className="era-label era-two">TRANSFORMERS · 2017–2018</div>
@@ -587,7 +604,7 @@ export default function Home() {
                       >
                         <span className="node-topline"><i /> {paper.venue}</span>
                         <strong>{paper.shortTitle}</strong>
-                        <span className="node-meta">{paper.year} · {paper.category}</span>
+                        <span className="node-meta">{paper.year} · {scopeId === "all" ? projects.find((project) => project.id === paper.projectId)?.name ?? "미분류" : paper.category}</span>
                       </button>
                     );
                   })}
