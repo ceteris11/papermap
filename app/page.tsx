@@ -209,7 +209,12 @@ function CitationEdge({ edge, papers, selectedId }: { edge: Edge; papers: Paper[
   return (
     <div
       className={`citation-edge ${active ? "is-active" : ""}`}
-      style={{ left: x1, top: y1, width: length, transform: `rotate(${angle}deg)` }}
+      style={{
+        left: `${x1}px`,
+        top: `${y1}px`,
+        width: `${length.toFixed(3)}px`,
+        transform: `rotate(${angle.toFixed(3)}deg)`,
+      }}
     />
   );
 }
