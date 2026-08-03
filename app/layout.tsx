@@ -27,13 +27,13 @@ export async function generateMetadata(): Promise<Metadata> {
       title: "Papermap",
       description: "Read · Connect · Remember",
       type: "website",
-      images: [{ url: "/og.png", width: 1746, height: 909, alt: "Papermap citation graph" }],
+      images: [{ url: "/og-projects.png", width: 1746, height: 909, alt: "Papermap project citation graphs" }],
     },
     twitter: {
       card: "summary_large_image",
       title: "Papermap",
       description: "Read · Connect · Remember",
-      images: ["/og.png"],
+      images: ["/og-projects.png"],
     },
   };
 }
