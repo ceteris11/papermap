@@ -1,13 +1,43 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
-
-type Category = "모델" | "방법론" | "데이터셋" | "서베이";
+import { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from "react";
+import { buildSelectedCitationHierarchy } from "@/lib/citation-hierarchy";
 
 type Project = {
   id: string;
   name: string;
   color: string;
+};
+
+type PaperReference = {
+  title: string;
+  semanticScholarId: string;
+  arxivId: string;
+  doi: string;
+};
+
+type PaperRecommendation = PaperReference & {
+  citedByCount: number;
+  citingPaperTitles: string[];
+};
+
+type CitationLookup = {
+  status: "loaded" | "unavailable";
+  provider: "semantic-scholar";
+  semanticScholarId?: string;
+  arxivId?: string;
+  doi?: string;
+  citationCount?: number;
+  references: PaperReference[];
+  message?: string;
+};
+
+type ConferenceName = "CVPR" | "ECCV" | "ICCV" | "ICML" | "NeurIPS" | "SIGGRAPH" | "AAAI" | "ICLR";
+
+type VenueDraft = {
+  conference: ConferenceName;
+  year: string;
+  recognition: string;
 };
 
 type Paper = {
@@ -16,8 +46,11 @@ type Paper = {
   title: string;
   authors: string;
   year: number;
+  month: number;
   venue: string;
-  category: Category;
+  venueConference?: ConferenceName;
+  venueYear?: number;
+  venueRecognition?: string;
   abstract: string;
   arxiv: string;
   pdf: string;
@@ -26,22 +59,57 @@ type Paper = {
   y: number;
   accent: string;
   projectId: string;
+  read?: boolean;
   custom?: boolean;
+  semanticScholarId?: string;
+  arxivId?: string;
+  doi?: string;
+  references?: PaperReference[];
+  citationLookupStatus?: CitationLookup["status"];
 };
 
 type Edge = { from: string; to: string };
+type DisplayEdge = Edge & { bidirectional: boolean };
 
 type PaperDraft = {
   arxiv: string;
+  semanticScholarId: string;
   title: string;
   authors: string;
   venue: string;
   year: string;
+  month: string;
   pdf: string;
   abstract: string;
   note: string;
   projectId: string;
 };
+
+type PaperImportData = Partial<PaperDraft> & {
+  arxivId?: string;
+  citationLookup?: CitationLookup;
+  error?: string;
+};
+
+type LibraryResponse = {
+  initialized: boolean;
+  projects: Project[];
+  papers: Paper[];
+  notes: Record<string, string>;
+  detailPanelWidth?: number;
+  error?: string;
+};
+
+const LEGACY_STORAGE_KEYS = [
+  "papermap-notes",
+  "papermap-custom-papers",
+  "papermap-projects",
+  "papermap-project-assignments",
+  "papermap-deleted-paper-ids",
+  "papermap-paper-date-overrides",
+];
+
+const NOTE_SAVE_DEBOUNCE_MS = 1_000;
 
 const INITIAL_PROJECTS: Project[] = [
   { id: "foundation", name: "Foundation Models", color: "#5967D8" },
@@ -50,14 +118,52 @@ const INITIAL_PROJECTS: Project[] = [
 
 const EMPTY_DRAFT: PaperDraft = {
   arxiv: "",
+  semanticScholarId: "",
   title: "",
   authors: "",
   venue: "",
   year: "",
+  month: "",
   pdf: "",
   abstract: "",
   note: "",
   projectId: "foundation",
+};
+
+const CONFERENCE_OPTIONS: Array<{ name: ConferenceName; recognitions: string[] }> = [
+  { name: "CVPR", recognitions: ["Poster", "Highlight", "Oral", "Best Paper", "Workshop"] },
+  { name: "ECCV", recognitions: ["Poster", "Spotlight", "Oral", "Best Paper", "Workshop"] },
+  { name: "ICCV", recognitions: ["Poster", "Highlight", "Oral", "Best Paper", "Workshop"] },
+  { name: "ICML", recognitions: ["Poster", "Spotlight", "Oral", "Outstanding Paper", "Workshop"] },
+  { name: "NeurIPS", recognitions: ["Poster", "Spotlight", "Oral", "Best Paper", "Workshop"] },
+  { name: "SIGGRAPH", recognitions: ["Conference Paper", "Journal Paper", "Honorable Mention", "Best Paper", "Workshop"] },
+  { name: "AAAI", recognitions: ["Poster", "Spotlight", "Oral", "Distinguished Paper", "Outstanding Paper", "Workshop"] },
+  { name: "ICLR", recognitions: ["Poster", "Spotlight", "Oral", "Outstanding Paper", "Workshop"] },
+];
+
+const RECOGNITION_DESCRIPTIONS: Record<string, string> = {
+  Poster: "Standard poster presentation",
+  Highlight: "Highlighted paper presentation",
+  Spotlight: "Spotlight presentation",
+  Oral: "Oral presentation",
+  "Conference Paper": "Conference paper track",
+  "Journal Paper": "ACM TOG journal track",
+  "Honorable Mention": "Honorable mention award",
+  "Best Paper": "Best paper award",
+  "Distinguished Paper": "Distinguished paper recognition",
+  "Outstanding Paper": "Outstanding paper recognition",
+  Workshop: "Conference workshop presentation",
+};
+
+const VENUE_YEARS = Array.from(
+  { length: new Date().getFullYear() - 1979 },
+  (_, index) => new Date().getFullYear() + 1 - index,
+);
+
+const EMPTY_VENUE_DRAFT: VenueDraft = {
+  conference: "CVPR",
+  year: String(new Date().getFullYear()),
+  recognition: "Poster",
 };
 
 const INITIAL_PAPERS: Paper[] = [
@@ -65,12 +171,12 @@ const INITIAL_PAPERS: Paper[] = [
     id: "attention",
     shortTitle: "Attention is All You Need",
     title: "Attention Is All You Need",
-    authors: "Ashish Vaswani 외 7명",
+    authors: "Ashish Vaswani et al.",
     year: 2017,
+    month: 6,
     venue: "NeurIPS 2017",
-    category: "방법론",
     abstract:
-      "순환 구조와 합성곱 없이 attention만으로 구성된 Transformer를 제안한다. 병렬 학습 효율을 높이면서 기계 번역에서 강력한 성능을 달성했고, 이후 대규모 언어 모델의 기반이 되었다.",
+      "Introduces the Transformer, an architecture built entirely on attention without recurrence or convolution. It improves training parallelism while achieving strong machine translation results and became the foundation of later large language models.",
     arxiv: "https://arxiv.org/abs/1706.03762",
     pdf: "https://arxiv.org/pdf/1706.03762",
     citations: 148230,
@@ -83,12 +189,12 @@ const INITIAL_PAPERS: Paper[] = [
     id: "bert",
     shortTitle: "BERT",
     title: "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
-    authors: "Jacob Devlin 외 3명",
+    authors: "Jacob Devlin et al.",
     year: 2018,
+    month: 10,
     venue: "NAACL 2019",
-    category: "모델",
     abstract:
-      "모든 층에서 좌우 문맥을 함께 사용하는 양방향 Transformer 사전학습 방법을 제안한다. 간단한 fine-tuning만으로 다양한 자연어 이해 과제에서 높은 성능을 보였다.",
+      "Introduces bidirectional Transformer pre-training that jointly uses left and right context at every layer. With simple fine-tuning, it achieves strong results across a wide range of natural language understanding tasks.",
     arxiv: "https://arxiv.org/abs/1810.04805",
     pdf: "https://arxiv.org/pdf/1810.04805",
     citations: 126410,
@@ -101,12 +207,12 @@ const INITIAL_PAPERS: Paper[] = [
     id: "gpt3",
     shortTitle: "Language Models are Few-Shot Learners",
     title: "Language Models are Few-Shot Learners",
-    authors: "Tom B. Brown 외 30명",
+    authors: "Tom B. Brown et al.",
     year: 2020,
+    month: 5,
     venue: "NeurIPS 2020",
-    category: "모델",
     abstract:
-      "175B 파라미터 언어 모델 GPT-3를 통해, 별도의 gradient update 없이도 프롬프트 안의 소수 예시만으로 여러 자연어 과제를 수행할 수 있음을 보여준다.",
+      "Demonstrates that a 175-billion-parameter language model can perform many natural language tasks from a few examples in the prompt, without gradient updates.",
     arxiv: "https://arxiv.org/abs/2005.14165",
     pdf: "https://arxiv.org/pdf/2005.14165",
     citations: 39260,
@@ -119,12 +225,12 @@ const INITIAL_PAPERS: Paper[] = [
     id: "vit",
     shortTitle: "An Image is Worth 16×16 Words",
     title: "An Image is Worth 16×16 Words: Transformers for Image Recognition at Scale",
-    authors: "Alexey Dosovitskiy 외 11명",
+    authors: "Alexey Dosovitskiy et al.",
     year: 2020,
+    month: 10,
     venue: "ICLR 2021",
-    category: "모델",
     abstract:
-      "이미지를 patch sequence로 나누고 표준 Transformer에 직접 입력하는 Vision Transformer를 제안한다. 대규모 사전학습 시 CNN과 경쟁하는 이미지 인식 성능을 보였다.",
+      "Splits images into sequences of patches and feeds them directly into a standard Transformer. With large-scale pre-training, Vision Transformer becomes competitive with convolutional networks for image recognition.",
     arxiv: "https://arxiv.org/abs/2010.11929",
     pdf: "https://arxiv.org/pdf/2010.11929",
     citations: 52610,
@@ -137,12 +243,12 @@ const INITIAL_PAPERS: Paper[] = [
     id: "seq2seq",
     shortTitle: "Sequence to Sequence Learning",
     title: "Sequence to Sequence Learning with Neural Networks",
-    authors: "Ilya Sutskever 외 2명",
+    authors: "Ilya Sutskever et al.",
     year: 2014,
+    month: 9,
     venue: "NeurIPS 2014",
-    category: "방법론",
     abstract:
-      "두 개의 심층 LSTM을 이용해 입력 sequence를 고정 길이 표현으로 변환하고 출력 sequence를 생성하는 end-to-end 학습 방법을 소개한다.",
+      "Introduces an end-to-end sequence learning method that uses two deep LSTMs to encode an input sequence into a fixed-length representation and generate an output sequence.",
     arxiv: "https://arxiv.org/abs/1409.3215",
     pdf: "https://arxiv.org/pdf/1409.3215",
     citations: 38220,
@@ -155,12 +261,12 @@ const INITIAL_PAPERS: Paper[] = [
     id: "neuralmt",
     shortTitle: "Neural Machine Translation",
     title: "Neural Machine Translation by Jointly Learning to Align and Translate",
-    authors: "Dzmitry Bahdanau 외 2명",
+    authors: "Dzmitry Bahdanau et al.",
     year: 2014,
+    month: 9,
     venue: "ICLR 2015",
-    category: "방법론",
     abstract:
-      "번역 과정에서 원문의 관련 부분을 동적으로 탐색하는 attention 기반 정렬 방식을 도입해, 고정 길이 표현의 병목을 완화했다.",
+      "Introduces attention-based alignment that dynamically searches relevant parts of the source sentence during translation, reducing the bottleneck of a fixed-length representation.",
     arxiv: "https://arxiv.org/abs/1409.0473",
     pdf: "https://arxiv.org/pdf/1409.0473",
     citations: 31240,
@@ -173,12 +279,12 @@ const INITIAL_PAPERS: Paper[] = [
     id: "elmo",
     shortTitle: "Deep Contextualized Word Representations",
     title: "Deep Contextualized Word Representations",
-    authors: "Matthew E. Peters 외 5명",
+    authors: "Matthew E. Peters et al.",
     year: 2018,
+    month: 2,
     venue: "NAACL 2018",
-    category: "모델",
     abstract:
-      "문장 전체를 고려하는 양방향 언어 모델의 내부 상태로 단어 표현을 구성해, 단어의 문맥에 따른 의미와 문법 정보를 함께 포착한다.",
+      "Builds word representations from the internal states of a bidirectional language model over the full sentence, capturing both contextual meaning and syntax.",
     arxiv: "https://arxiv.org/abs/1802.05365",
     pdf: "https://arxiv.org/pdf/1802.05365",
     citations: 27180,
@@ -191,12 +297,12 @@ const INITIAL_PAPERS: Paper[] = [
     id: "resnet",
     shortTitle: "Deep Residual Learning",
     title: "Deep Residual Learning for Image Recognition",
-    authors: "Kaiming He 외 3명",
+    authors: "Kaiming He et al.",
     year: 2015,
+    month: 12,
     venue: "CVPR 2016",
-    category: "모델",
     abstract:
-      "Residual connection을 이용해 매우 깊은 신경망의 최적화를 쉽게 만들었고, 이미지 인식 및 다양한 비전 과제의 표준 backbone이 되었다.",
+      "Uses residual connections to make very deep neural networks easier to optimize, becoming a standard backbone for image recognition and many other vision tasks.",
     arxiv: "https://arxiv.org/abs/1512.03385",
     pdf: "https://arxiv.org/pdf/1512.03385",
     citations: 224650,
@@ -207,7 +313,7 @@ const INITIAL_PAPERS: Paper[] = [
   },
 ];
 
-const EDGES: Edge[] = [
+const INITIAL_EDGES: Edge[] = [
   { from: "seq2seq", to: "attention" },
   { from: "neuralmt", to: "attention" },
   { from: "attention", to: "bert" },
@@ -218,7 +324,210 @@ const EDGES: Edge[] = [
   { from: "resnet", to: "vit" },
 ];
 
-const categories: Array<"전체" | Category> = ["전체", "모델", "방법론", "데이터셋", "서베이"];
+function normalizeArxivId(value?: string) {
+  if (!value) return "";
+  const match = value.match(/(?:arxiv\.org\/(?:abs|pdf)\/)?((?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})(?:v\d+)?)/i);
+  return (match?.[1] ?? "").replace(/\.pdf$/i, "").replace(/v\d+$/i, "").toLowerCase();
+}
+
+function dateFromArxivIdentifier(value?: string) {
+  const id = normalizeArxivId(value);
+  const match = id.match(/^(\d{2})(\d{2})\./) ?? id.match(/\/(\d{2})(\d{2})\d{3}$/);
+  if (!match) return null;
+  const shortYear = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return null;
+  return { year: shortYear >= 91 ? 1900 + shortYear : 2000 + shortYear, month };
+}
+
+function formatPaperDate(paper: Pick<Paper, "year" | "month">) {
+  return `${paper.year}.${String(paper.month).padStart(2, "0")}`;
+}
+
+function primaryVenue(paper: Pick<Paper, "venue" | "venueConference" | "venueYear" | "venueRecognition">) {
+  return paper.venueConference && paper.venueYear
+    ? `${paper.venueConference} ${paper.venueYear}${paper.venueRecognition ? ` · ${paper.venueRecognition}` : ""}`
+    : paper.venue;
+}
+
+function stripLegacyPaperType(paper: Paper & { category?: unknown }) {
+  const cleaned = { ...paper };
+  delete cleaned.category;
+  return cleaned;
+}
+
+function readLegacyBrowserLibrary() {
+  function readJson<T>(key: string, fallback: T): T {
+    try {
+      const value = window.localStorage.getItem(key);
+      return value ? JSON.parse(value) as T : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  const storedProjects = readJson<Project[]>("papermap-projects", INITIAL_PROJECTS);
+  const projects = Array.isArray(storedProjects) && storedProjects.length ? storedProjects : INITIAL_PROJECTS;
+  const assignments = readJson<Record<string, string>>("papermap-project-assignments", {});
+  const deletedPaperIds = new Set(readJson<string[]>("papermap-deleted-paper-ids", []));
+  const dateOverrides = readJson<Record<string, { year: number; month: number }>>("papermap-paper-date-overrides", {});
+  const initialPapers = INITIAL_PAPERS
+    .filter((paper) => !deletedPaperIds.has(paper.id))
+    .map((paper) => ({ ...paper, ...dateOverrides[paper.id], projectId: assignments[paper.id] ?? paper.projectId }));
+  const storedPapers = readJson<Array<Paper & { category?: unknown }>>("papermap-custom-papers", []);
+  const customPapers = Array.isArray(storedPapers)
+    ? storedPapers
+      .filter((paper) => paper?.id && !deletedPaperIds.has(paper.id))
+      .map((paper) => {
+        const cleanedPaper = stripLegacyPaperType(paper);
+        const inferredDate = dateFromArxivIdentifier(cleanedPaper.arxivId || cleanedPaper.arxiv);
+        return {
+          ...cleanedPaper,
+          year: dateOverrides[cleanedPaper.id]?.year ?? inferredDate?.year ?? cleanedPaper.year ?? new Date().getFullYear(),
+          month: dateOverrides[cleanedPaper.id]?.month ?? inferredDate?.month ?? cleanedPaper.month ?? 1,
+          projectId: assignments[cleanedPaper.id] ?? cleanedPaper.projectId ?? projects[0]?.id ?? "foundation",
+        };
+      })
+    : [];
+
+  return {
+    projects,
+    papers: [...initialPapers, ...customPapers.filter((paper) => !initialPapers.some((initial) => initial.id === paper.id))],
+    notes: readJson<Record<string, string>>("papermap-notes", {}),
+  };
+}
+
+function normalizeTitle(value?: string) {
+  return (value ?? "")
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9가-힣]+/g, " ")
+    .trim();
+}
+
+function semanticScholarPaperId(rawUrl: string) {
+  try {
+    const url = new URL(rawUrl);
+    if (!/(^|\.)semanticscholar\.org$/i.test(url.hostname)) return "";
+    return url.pathname.match(/\/paper\/(?:[^/]+\/)?([0-9a-f]{40})(?:\/|$)/i)?.[1] ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function paperMatchesReference(paper: Paper, reference: PaperReference) {
+  if (reference.semanticScholarId && paper.semanticScholarId === reference.semanticScholarId) return true;
+  if (reference.arxivId && normalizeArxivId(paper.arxivId || paper.arxiv) === normalizeArxivId(reference.arxivId)) return true;
+  if (reference.doi && paper.doi?.toLowerCase() === reference.doi.toLowerCase()) return true;
+
+  const paperTitle = normalizeTitle(paper.title);
+  const referenceTitle = normalizeTitle(reference.title);
+  return Boolean(paperTitle && referenceTitle && paperTitle === referenceTitle);
+}
+
+function buildPaperRecommendations(sourcePapers: Paper[], registeredPapers: Paper[]) {
+  const aggregated = new Map<string, PaperReference & { citingPaperIds: Set<string>; citingPaperTitles: string[] }>();
+
+  for (const citingPaper of sourcePapers) {
+    for (const reference of citingPaper.references ?? []) {
+      if (registeredPapers.some((paper) => paperMatchesReference(paper, reference))) continue;
+      const key = reference.semanticScholarId
+        ? `s2:${reference.semanticScholarId}`
+        : reference.arxivId
+          ? `arxiv:${normalizeArxivId(reference.arxivId)}`
+          : reference.doi
+            ? `doi:${reference.doi.toLowerCase()}`
+            : `title:${normalizeTitle(reference.title)}`;
+      if (!key.split(":")[1]) continue;
+
+      const existing = aggregated.get(key) ?? {
+        ...reference,
+        citingPaperIds: new Set<string>(),
+        citingPaperTitles: [],
+      };
+      if (!existing.citingPaperIds.has(citingPaper.id)) {
+        existing.citingPaperIds.add(citingPaper.id);
+        existing.citingPaperTitles.push(citingPaper.shortTitle);
+      }
+      if (!existing.arxivId && reference.arxivId) existing.arxivId = reference.arxivId;
+      if (!existing.doi && reference.doi) existing.doi = reference.doi;
+      if (!existing.title && reference.title) existing.title = reference.title;
+      aggregated.set(key, existing);
+    }
+  }
+
+  return [...aggregated.values()]
+    .map(({ citingPaperIds, ...recommendation }): PaperRecommendation => ({
+      ...recommendation,
+      citedByCount: citingPaperIds.size,
+    }))
+    .sort((a, b) => b.citedByCount - a.citedByCount || a.title.localeCompare(b.title));
+}
+
+function buildCitationEdges(papers: Paper[]) {
+  const paperIds = new Set(papers.map((paper) => paper.id));
+  const edges = new Map<string, Edge>();
+
+  for (const edge of INITIAL_EDGES) {
+    if (paperIds.has(edge.from) && paperIds.has(edge.to)) edges.set(`${edge.from}:${edge.to}`, edge);
+  }
+
+  for (const citingPaper of papers) {
+    for (const reference of citingPaper.references ?? []) {
+      const citedPaper = papers.find((candidate) => candidate.id !== citingPaper.id && paperMatchesReference(candidate, reference));
+      if (!citedPaper) continue;
+      const edge = { from: citedPaper.id, to: citingPaper.id };
+      edges.set(`${edge.from}:${edge.to}`, edge);
+    }
+  }
+
+  return [...edges.values()];
+}
+
+function collapseReciprocalEdges(edges: Edge[]) {
+  const directedKeys = new Set(edges.map((edge) => `${edge.from}:${edge.to}`));
+  const renderedPairs = new Set<string>();
+  const displayEdges: DisplayEdge[] = [];
+
+  for (const edge of edges) {
+    const pairKey = [edge.from, edge.to].sort().join(":");
+    const bidirectional = directedKeys.has(`${edge.to}:${edge.from}`);
+    if (bidirectional && renderedPairs.has(pairKey)) continue;
+    if (bidirectional) renderedPairs.add(pairKey);
+    displayEdges.push({ ...edge, bidirectional });
+  }
+
+  return displayEdges;
+}
+
+function buildChronologicalLayout(papers: Paper[]) {
+  const sorted = [...papers].sort((a, b) =>
+    (a.year * 12 + a.month) - (b.year * 12 + b.month) || a.title.localeCompare(b.title),
+  );
+  const monthColumns = new Map<string, Paper[]>();
+
+  for (const paper of sorted) {
+    const key = `${paper.year}-${paper.month}`;
+    monthColumns.set(key, [...(monthColumns.get(key) ?? []), paper]);
+  }
+
+  const positioned: Paper[] = [];
+  let furthestY = 0;
+  [...monthColumns.values()].forEach((column, columnIndex) => {
+    const startingLane = columnIndex % 4;
+    column.forEach((paper, rowIndex) => {
+      const y = 58 + (startingLane + rowIndex) * 140;
+      furthestY = Math.max(furthestY, y);
+      positioned.push({ ...paper, x: 64 + columnIndex * 248, y });
+    });
+  });
+
+  return {
+    papers: positioned,
+    width: Math.max(940, 128 + monthColumns.size * 248),
+    height: Math.max(680, furthestY + 150),
+  };
+}
 
 function initials(title: string) {
   return title
@@ -230,37 +539,48 @@ function initials(title: string) {
     .toUpperCase();
 }
 
-function CitationEdge({ edge, papers, selectedId }: { edge: Edge; papers: Paper[]; selectedId: string }) {
+function CitationEdge({ edge, papers, selectedId, highlightAll = false }: { edge: DisplayEdge; papers: Paper[]; selectedId: string; highlightAll?: boolean }) {
   const from = papers.find((paper) => paper.id === edge.from);
   const to = papers.find((paper) => paper.id === edge.to);
   if (!from || !to) return null;
 
-  const fromCenterX = from.x + 91;
-  const fromCenterY = from.y + 52;
-  const toCenterX = to.x + 91;
-  const toCenterY = to.y + 52;
+  const nodeHalfWidth = 91;
+  const nodeHalfHeight = 57.5;
+  const fromCenterX = from.x + nodeHalfWidth;
+  const fromCenterY = from.y + nodeHalfHeight;
+  const toCenterX = to.x + nodeHalfWidth;
+  const toCenterY = to.y + nodeHalfHeight;
   const dx = toCenterX - fromCenterX;
   const dy = toCenterY - fromCenterY;
   const centerDistance = Math.sqrt(dx * dx + dy * dy);
   const unitX = dx / centerDistance;
   const unitY = dy / centerDistance;
   const boundaryDistance = Math.min(
-    Math.abs(unitX) > 0.001 ? 91 / Math.abs(unitX) : Number.POSITIVE_INFINITY,
-    Math.abs(unitY) > 0.001 ? 52 / Math.abs(unitY) : Number.POSITIVE_INFINITY,
+    Math.abs(unitX) > 0.001 ? nodeHalfWidth / Math.abs(unitX) : Number.POSITIVE_INFINITY,
+    Math.abs(unitY) > 0.001 ? nodeHalfHeight / Math.abs(unitY) : Number.POSITIVE_INFINITY,
   );
-  const startOffset = boundaryDistance + 3;
-  const endOffset = boundaryDistance + 11;
+  const gapDistance = Math.max(0, centerDistance - boundaryDistance * 2);
+  const bidirectionalClearance = Math.min(15, Math.max(8, (gapDistance - 3) / 2));
+  const startClearance = edge.bidirectional ? bidirectionalClearance : 3;
+  const endClearance = edge.bidirectional ? bidirectionalClearance : 11;
+  const startOffset = boundaryDistance + startClearance;
+  const endOffset = boundaryDistance + endClearance;
   const x1 = fromCenterX + unitX * startOffset;
   const y1 = fromCenterY + unitY * startOffset;
-  const length = Math.max(16, centerDistance - startOffset - endOffset);
+  const length = Math.max(edge.bidirectional ? 3 : 2, centerDistance - startOffset - endOffset);
   const angle = Math.atan2(dy, dx) * (180 / Math.PI);
-  const active = edge.from === selectedId || edge.to === selectedId;
+  const active = highlightAll || edge.from === selectedId || edge.to === selectedId;
 
   return (
     <div
-      className={`citation-edge ${active ? "is-active" : ""}`}
+      className={`citation-edge ${edge.bidirectional ? "is-bidirectional" : ""} ${active ? "is-active" : ""}`}
+      data-edge-from={edge.from}
+      data-edge-to={edge.to}
+      data-bidirectional={edge.bidirectional ? "true" : "false"}
       role="img"
-      aria-label={`${from.shortTitle}에서 ${to.shortTitle} 방향. ${to.shortTitle}이 ${from.shortTitle}을 인용함.`}
+      aria-label={edge.bidirectional
+        ? `${from.shortTitle} and ${to.shortTitle} cite each other.`
+        : `${from.shortTitle} to ${to.shortTitle}. ${to.shortTitle} cites ${from.shortTitle}.`}
       style={{
         left: `${x1}px`,
         top: `${y1}px`,
@@ -271,69 +591,212 @@ function CitationEdge({ edge, papers, selectedId }: { edge: Edge; papers: Paper[
   );
 }
 
+function PaperNoteEditor({
+  paperId,
+  paperTitle,
+  initialValue,
+  onSave,
+}: {
+  paperId: string;
+  paperTitle: string;
+  initialValue: string;
+  onSave: (paperId: string, content: string) => Promise<boolean>;
+}) {
+  const [value, setValue] = useState(initialValue);
+  const [saveState, setSaveState] = useState<"saved" | "pending" | "saving" | "error">("saved");
+  const saveTimer = useRef<number | null>(null);
+  const editVersion = useRef(0);
+  const pendingNote = useRef({ content: initialValue, dirty: false });
+  const onSaveRef = useRef(onSave);
+
+  useEffect(() => {
+    onSaveRef.current = onSave;
+  }, [onSave]);
+
+  useEffect(() => {
+    if (!pendingNote.current.dirty) setValue(initialValue);
+  }, [initialValue]);
+
+  useEffect(() => () => {
+    if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    if (!pendingNote.current.dirty) return;
+    pendingNote.current.dirty = false;
+    void onSaveRef.current(paperId, pendingNote.current.content);
+  }, [paperId]);
+
+  function updateValue(nextValue: string) {
+    const version = editVersion.current + 1;
+    editVersion.current = version;
+    pendingNote.current = { content: nextValue, dirty: true };
+    setValue(nextValue);
+    setSaveState("pending");
+    if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(async () => {
+      saveTimer.current = null;
+      pendingNote.current.dirty = false;
+      setSaveState("saving");
+      const didSave = await onSaveRef.current(paperId, nextValue);
+      if (version !== editVersion.current) return;
+      if (!didSave) pendingNote.current.dirty = true;
+      setSaveState(didSave ? "saved" : "error");
+    }, NOTE_SAVE_DEBOUNCE_MS);
+  }
+
+  const statusText = saveState === "saved" ? "Saved" : saveState === "error" ? "Save failed" : "Saving…";
+
+  return (
+    <section className="detail-section note-section">
+      <div className="section-heading">
+        <h3>My notes</h3>
+        <span className={`save-state ${saveState === "saved" ? "saved" : ""}`} aria-live="polite"><i /> {statusText}</span>
+      </div>
+      <textarea
+        value={value}
+        onChange={(event) => updateValue(event.target.value)}
+        placeholder="Record key ideas, points to revisit, and connections to your research…"
+        aria-label={`${paperTitle} notes`}
+      />
+    </section>
+  );
+}
+
 export default function Home() {
   const [papers, setPapers] = useState<Paper[]>(INITIAL_PAPERS);
   const [projects, setProjects] = useState<Project[]>(INITIAL_PROJECTS);
   const [scopeId, setScopeId] = useState("foundation");
   const [selectedId, setSelectedId] = useState("attention");
-  const [activeView, setActiveView] = useState<"graph" | "library">("graph");
-  const [category, setCategory] = useState<(typeof categories)[number]>("전체");
+  const [activeView, setActiveView] = useState<"graph" | "library" | "recommendations">("graph");
   const [query, setQuery] = useState("");
   const [notes, setNotes] = useState<Record<string, string>>({});
-  const [saved, setSaved] = useState(true);
   const [detailOpen, setDetailOpen] = useState(true);
+  const [detailPanelWidth, setDetailPanelWidth] = useState(390);
+  const [isResizingDetail, setIsResizingDetail] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [venueModalOpen, setVenueModalOpen] = useState(false);
+  const [venueDraft, setVenueDraft] = useState<VenueDraft>(EMPTY_VENUE_DRAFT);
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [draft, setDraft] = useState<PaperDraft>(EMPTY_DRAFT);
   const [arxivStatus, setArxivStatus] = useState<"idle" | "loading" | "loaded" | "error">("idle");
   const [arxivMessage, setArxivMessage] = useState("");
+  const [pendingCitationLookup, setPendingCitationLookup] = useState<CitationLookup | null>(null);
   const [zoom, setZoom] = useState(1);
+  const [hierarchicalView, setHierarchicalView] = useState(false);
   const [toast, setToast] = useState("");
+  const [isPanning, setIsPanning] = useState(false);
+  const [databaseStatus, setDatabaseStatus] = useState<"loading" | "ready" | "error">("loading");
+  const graphViewportRef = useRef<HTMLDivElement>(null);
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const detailPanelRef = useRef<HTMLElement>(null);
+  const panState = useRef<{ pointerId: number; startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
+  const detailResizeState = useRef<{ pointerId: number; startX: number; startWidth: number; currentWidth: number } | null>(null);
+  const librarySaveQueue = useRef<Promise<void>>(Promise.resolve());
+  const panelWidthSaveTimer = useRef<number | null>(null);
 
   useEffect(() => {
-    try {
-      const storedNotes = window.localStorage.getItem("papermap-notes");
-      const storedPapers = window.localStorage.getItem("papermap-custom-papers");
-      const storedProjects = window.localStorage.getItem("papermap-projects");
-      const storedAssignments = window.localStorage.getItem("papermap-project-assignments");
-      if (storedNotes) setNotes(JSON.parse(storedNotes));
-      if (storedProjects) setProjects(JSON.parse(storedProjects));
-      const assignments: Record<string, string> = storedAssignments ? JSON.parse(storedAssignments) : {};
-      const initialPapers = INITIAL_PAPERS.map((paper) => ({ ...paper, projectId: assignments[paper.id] ?? paper.projectId }));
-      const customPapers = storedPapers
-        ? (JSON.parse(storedPapers) as Paper[]).map((paper) => ({ ...paper, projectId: assignments[paper.id] ?? paper.projectId ?? "foundation" }))
-        : [];
-      setPapers([...initialPapers, ...customPapers]);
-    } catch {
-      // Local storage is optional; the prototype still works without it.
+    let cancelled = false;
+
+    async function hydrateFromDatabase() {
+      try {
+        const legacy = readLegacyBrowserLibrary();
+        const response = await fetch("/api/library", { cache: "no-store" });
+        const current = await response.json() as LibraryResponse;
+        if (!response.ok) throw new Error(current.error || "Failed to open the local database.");
+
+        let library = current;
+        if (!current.initialized) {
+          const migrationResponse = await fetch("/api/library", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(legacy),
+          });
+          library = await migrationResponse.json() as LibraryResponse;
+          if (!migrationResponse.ok) throw new Error(library.error || "Failed to migrate existing data to the local database.");
+        }
+
+        if (cancelled) return;
+        setProjects(library.projects);
+        setPapers(library.papers);
+        setNotes(library.notes);
+        if (library.detailPanelWidth) setDetailPanelWidth(library.detailPanelWidth);
+        const firstPaper = library.papers[0];
+        if (!library.projects.some((project) => project.id === scopeId)) {
+          setScopeId(library.projects[0]?.id ?? "");
+        }
+        if (!library.papers.some((paper) => paper.id === selectedId) && firstPaper) {
+          setSelectedId(firstPaper.id);
+        }
+        setDetailOpen(Boolean(firstPaper));
+        setDatabaseStatus("ready");
+        LEGACY_STORAGE_KEYS.forEach((key) => window.localStorage.removeItem(key));
+      } catch (error) {
+        if (cancelled) return;
+        setDatabaseStatus("error");
+        setToast(error instanceof Error ? error.message : "Failed to open the local database.");
+      }
     }
+
+    void hydrateFromDatabase();
+    return () => {
+      cancelled = true;
+      if (panelWidthSaveTimer.current !== null) window.clearTimeout(panelWidthSaveTimer.current);
+    };
+    // The initial client state is intentionally migrated only once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    if (!modalOpen || !/arxiv\.org\/(abs|pdf)\//i.test(draft.arxiv)) return;
-    const timer = window.setTimeout(() => void importArxiv(draft.arxiv), 550);
+    const supportedPaperUrl = /arxiv\.org\/(abs|pdf)\//i.test(draft.arxiv) || Boolean(semanticScholarPaperId(draft.arxiv));
+    if (!modalOpen || arxivStatus !== "idle" || !supportedPaperUrl) return;
+    const timer = window.setTimeout(() => void importPaperLink(draft.arxiv), 550);
     return () => window.clearTimeout(timer);
-  }, [draft.arxiv, modalOpen]);
+  }, [arxivStatus, draft.arxiv, modalOpen]);
 
   const selected = papers.find((paper) => paper.id === selectedId) ?? papers[0];
-  const currentProject = projects.find((project) => project.id === scopeId);
-  const scopedPapers = scopeId === "all" ? papers : papers.filter((paper) => paper.projectId === scopeId);
-  const relatedIds = new Set(
-    EDGES.filter((edge) => edge.from === selectedId || edge.to === selectedId).flatMap((edge) => [edge.from, edge.to]),
+  const selectedArxivId = normalizeArxivId(selected?.arxivId || selected?.arxiv);
+  const selectedArxivUrl = selectedArxivId ? `https://arxiv.org/abs/${selectedArxivId}` : "";
+  const selectedSemanticScholarUrl = selected?.semanticScholarId
+    ? `https://www.semanticscholar.org/paper/${selected.semanticScholarId}`
+    : "";
+  const selectedPdfUrl = selected?.pdf && selected.pdf !== "#" ? selected.pdf : "";
+  const resolvedScopeId = projects.some((project) => project.id === scopeId) ? scopeId : projects[0]?.id ?? "";
+  const currentProject = projects.find((project) => project.id === resolvedScopeId);
+  const scopedPapers = useMemo(
+    () => papers.filter((paper) => paper.projectId === resolvedScopeId),
+    [papers, resolvedScopeId],
+  );
+  const graphLayout = useMemo(() => buildChronologicalLayout(scopedPapers), [scopedPapers]);
+  const graphPapers = graphLayout.papers;
+  const citationEdges = useMemo(() => buildCitationEdges(papers), [papers]);
+  const citedReferenceIds = new Set(citationEdges.filter((edge) => edge.to === selectedId).map((edge) => edge.from));
+  const citingPaperIds = new Set(citationEdges.filter((edge) => edge.from === selectedId).map((edge) => edge.to));
+  const recommendations = useMemo(
+    () => buildPaperRecommendations(scopedPapers, papers),
+    [scopedPapers, papers],
   );
 
   const visiblePapers = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return scopedPapers.filter((paper) => {
-      const matchesCategory = category === "전체" || paper.category === category;
-      const matchesQuery = !normalized || `${paper.title} ${paper.authors} ${paper.venue}`.toLowerCase().includes(normalized);
-      return matchesCategory && matchesQuery;
+      const matchesQuery = !normalized || `${paper.title} ${paper.authors} ${primaryVenue(paper)} ${paper.venueRecognition ?? ""}`.toLowerCase().includes(normalized);
+      return matchesQuery;
     });
-  }, [scopedPapers, category, query]);
+  }, [scopedPapers, query]);
 
-  const visibleIds = new Set(visiblePapers.map((paper) => paper.id));
-  const scopedEdges = EDGES.filter((edge) => visibleIds.has(edge.from) && visibleIds.has(edge.to));
+  const visibleIds = useMemo(() => new Set(visiblePapers.map((paper) => paper.id)), [visiblePapers]);
+  const scopedEdges = useMemo(
+    () => citationEdges.filter((edge) => visibleIds.has(edge.from) && visibleIds.has(edge.to)),
+    [citationEdges, visibleIds],
+  );
+  const renderedEdges = useMemo(
+    () => hierarchicalView ? buildSelectedCitationHierarchy(scopedEdges, selectedId).edges : scopedEdges,
+    [hierarchicalView, scopedEdges, selectedId],
+  );
+  const displayEdges = useMemo(() => collapseReciprocalEdges(renderedEdges), [renderedEdges]);
+  const normalizedQuery = query.trim().toLowerCase();
+  const visibleRecommendations = recommendations.filter((paper) =>
+    !normalizedQuery || `${paper.title} ${paper.doi} ${paper.arxivId}`.toLowerCase().includes(normalizedQuery),
+  );
 
   function selectPaper(id: string) {
     setSelectedId(id);
@@ -343,16 +806,147 @@ export default function Home() {
   function changeScope(nextScope: string) {
     setScopeId(nextScope);
     setProjectMenuOpen(false);
-    const firstPaper = nextScope === "all" ? papers[0] : papers.find((paper) => paper.projectId === nextScope);
+    const firstPaper = papers.find((paper) => paper.projectId === nextScope);
     if (firstPaper) setSelectedId(firstPaper.id);
     setDetailOpen(Boolean(firstPaper));
   }
 
+  function changeView(view: "graph" | "library" | "recommendations") {
+    setActiveView(view);
+    setDetailOpen(view === "recommendations" ? false : Boolean(selected));
+  }
+
+  function startMapPan(event: ReactPointerEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement;
+    if (event.button !== 0 || target.closest("button, input, select, textarea, a")) return;
+    panState.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      scrollLeft: event.currentTarget.scrollLeft,
+      scrollTop: event.currentTarget.scrollTop,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setIsPanning(true);
+  }
+
+  function moveMapPan(event: ReactPointerEvent<HTMLDivElement>) {
+    const pan = panState.current;
+    if (!pan || pan.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    event.currentTarget.scrollLeft = pan.scrollLeft - (event.clientX - pan.startX);
+    event.currentTarget.scrollTop = pan.scrollTop - (event.clientY - pan.startY);
+  }
+
+  function endMapPan(event: ReactPointerEvent<HTMLDivElement>) {
+    if (panState.current?.pointerId !== event.pointerId) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    panState.current = null;
+    setIsPanning(false);
+  }
+
+  function clampDetailPanelWidth(width: number) {
+    const workspaceWidth = workspaceRef.current?.clientWidth ?? window.innerWidth;
+    const maximum = Math.max(320, Math.min(620, workspaceWidth - 420));
+    return Math.round(Math.min(maximum, Math.max(320, width)));
+  }
+
+  function scheduleDetailPanelWidthSave(width: number) {
+    if (panelWidthSaveTimer.current !== null) window.clearTimeout(panelWidthSaveTimer.current);
+    panelWidthSaveTimer.current = window.setTimeout(async () => {
+      panelWidthSaveTimer.current = null;
+      try {
+        const response = await fetch("/api/library", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ detailPanelWidth: width }),
+        });
+        const data = await response.json() as { error?: string };
+        if (!response.ok) throw new Error(data.error || "Failed to save panel width.");
+      } catch (error) {
+        setToast(error instanceof Error ? error.message : "Failed to save panel width.");
+      }
+    }, 250);
+  }
+
+  function startDetailResize(event: ReactPointerEvent<HTMLButtonElement>) {
+    if (event.button !== 0) return;
+    const currentWidth = detailPanelRef.current?.getBoundingClientRect().width ?? detailPanelWidth;
+    detailResizeState.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: currentWidth,
+      currentWidth,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setIsResizingDetail(true);
+    event.preventDefault();
+  }
+
+  function moveDetailResize(event: ReactPointerEvent<HTMLButtonElement>) {
+    const resize = detailResizeState.current;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    const nextWidth = clampDetailPanelWidth(resize.startWidth + resize.startX - event.clientX);
+    resize.currentWidth = nextWidth;
+    setDetailPanelWidth(nextWidth);
+    event.preventDefault();
+  }
+
+  function endDetailResize(event: ReactPointerEvent<HTMLButtonElement>) {
+    const resize = detailResizeState.current;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    detailResizeState.current = null;
+    setIsResizingDetail(false);
+    scheduleDetailPanelWidthSave(resize.currentWidth);
+  }
+
+  function resizeDetailWithKeyboard(event: ReactKeyboardEvent<HTMLButtonElement>) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const currentWidth = detailPanelRef.current?.getBoundingClientRect().width ?? detailPanelWidth;
+    const nextWidth = clampDetailPanelWidth(currentWidth + (event.key === "ArrowLeft" ? 20 : -20));
+    setDetailPanelWidth(nextWidth);
+    scheduleDetailPanelWidthSave(nextWidth);
+  }
+
   function openPaperModal() {
-    const targetProject = scopeId === "all" ? projects[0]?.id ?? "foundation" : scopeId;
+    if (databaseStatus === "loading") {
+      setToast("Opening the local database. Please wait.");
+      return;
+    }
+    if (!projects.length) {
+      setToast("Create a project before adding a paper.");
+      setProjectModalOpen(true);
+      return;
+    }
+    const targetProject = resolvedScopeId || projects[0]?.id || "foundation";
     setDraft({ ...EMPTY_DRAFT, projectId: targetProject });
     setArxivStatus("idle");
     setArxivMessage("");
+    setPendingCitationLookup(null);
+    setModalOpen(true);
+  }
+
+  function openRecommendedPaper(recommendation: PaperRecommendation) {
+    const arxivId = normalizeArxivId(recommendation.arxivId);
+    const paperUrl = arxivId
+      ? `https://arxiv.org/abs/${arxivId}`
+      : recommendation.semanticScholarId
+        ? `https://www.semanticscholar.org/paper/${recommendation.semanticScholarId}`
+        : "";
+    if (!paperUrl) return;
+    const targetProject = resolvedScopeId || projects[0]?.id || "foundation";
+    setDraft({
+      ...EMPTY_DRAFT,
+      arxiv: paperUrl,
+      semanticScholarId: recommendation.semanticScholarId,
+      title: recommendation.title,
+      projectId: targetProject,
+    });
+    setArxivStatus("idle");
+    setArxivMessage("");
+    setPendingCitationLookup(null);
     setModalOpen(true);
   }
 
@@ -361,60 +955,163 @@ export default function Home() {
     if (field === "arxiv") {
       setArxivStatus("idle");
       setArxivMessage("");
+      setPendingCitationLookup(null);
     }
   }
 
   async function importArxiv(rawUrl: string) {
     if (!/arxiv\.org\/(abs|pdf)\//i.test(rawUrl)) {
       setArxivStatus("error");
-      setArxivMessage("arXiv abstract 주소를 입력해주세요.");
+      setArxivMessage("Enter an arXiv abstract URL.");
       return null;
     }
 
     setArxivStatus("loading");
-    setArxivMessage("arXiv에서 논문 정보를 읽고 있어요…");
+    setArxivMessage("Loading paper information from arXiv…");
     try {
       const response = await fetch(`/api/arxiv?url=${encodeURIComponent(rawUrl)}`);
-      const data = await response.json() as Partial<PaperDraft> & { error?: string };
-      if (!response.ok) throw new Error(data.error || "논문 정보를 찾지 못했습니다.");
+      const data = await response.json() as PaperImportData;
+      if (!response.ok) throw new Error(data.error || "Paper information was not found.");
       setDraft((current) => ({
         ...current,
         title: data.title ?? current.title,
         authors: data.authors ?? current.authors,
         venue: data.venue ?? current.venue,
         year: String(data.year ?? current.year),
+        month: String(data.month ?? current.month),
         pdf: data.pdf ?? current.pdf,
         abstract: data.abstract ?? current.abstract,
       }));
+      setPendingCitationLookup(data.citationLookup ?? null);
       setArxivStatus("loaded");
-      setArxivMessage("제목, 저자, 초록과 PDF 링크를 불러왔습니다.");
+      if (data.citationLookup?.status === "loaded") {
+        setArxivMessage(`Loaded paper information and ${data.citationLookup.references.length} references. Papers already in the map will connect automatically.`);
+      } else {
+        setArxivMessage(data.citationLookup?.message ?? "Paper information was loaded, but citation data could not be retrieved.");
+      }
       return data;
     } catch (error) {
       setArxivStatus("error");
-      setArxivMessage(error instanceof Error ? error.message : "arXiv 정보를 불러오지 못했습니다.");
+      setArxivMessage(error instanceof Error ? error.message : "Failed to load arXiv information.");
       return null;
     }
   }
 
-  function updateNote(value: string) {
-    setSaved(false);
-    const next = { ...notes, [selected.id]: value };
-    setNotes(next);
-    window.localStorage.setItem("papermap-notes", JSON.stringify(next));
-    window.setTimeout(() => setSaved(true), 350);
+  async function importSemanticScholar(rawUrl: string) {
+    const paperId = semanticScholarPaperId(rawUrl);
+    if (!paperId) {
+      setArxivStatus("error");
+      setArxivMessage("Enter a Semantic Scholar paper URL.");
+      return null;
+    }
+
+    setArxivStatus("loading");
+    setArxivMessage("Loading paper information from Semantic Scholar…");
+    try {
+      const response = await fetch(`/api/semantic-scholar?paperId=${encodeURIComponent(paperId)}`);
+      const data = await response.json() as PaperImportData;
+      if (!response.ok) throw new Error(data.error || "Paper information was not found.");
+      setDraft((current) => ({
+        ...current,
+        arxiv: data.arxiv ?? current.arxiv,
+        title: data.title ?? current.title,
+        authors: data.authors ?? current.authors,
+        venue: data.venue ?? current.venue,
+        year: String(data.year ?? current.year),
+        month: String(data.month ?? current.month),
+        pdf: data.pdf ?? current.pdf,
+        abstract: data.abstract ?? current.abstract,
+      }));
+      setPendingCitationLookup(data.citationLookup ?? null);
+      setArxivStatus("loaded");
+      setArxivMessage(`Loaded Semantic Scholar metadata and ${data.citationLookup?.references.length ?? 0} references. Papers already in the map will connect automatically.`);
+      return data;
+    } catch (error) {
+      setArxivStatus("error");
+      setArxivMessage(error instanceof Error ? error.message : "Failed to load Semantic Scholar information.");
+      return null;
+    }
+  }
+
+  function importPaperLink(rawUrl: string) {
+    return semanticScholarPaperId(rawUrl) ? importSemanticScholar(rawUrl) : importArxiv(rawUrl);
+  }
+
+  function persistLibrary(nextProjects: Project[], nextPapers: Paper[]) {
+    const body = JSON.stringify({ projects: nextProjects, papers: nextPapers });
+    librarySaveQueue.current = librarySaveQueue.current
+      .catch(() => undefined)
+      .then(async () => {
+        const response = await fetch("/api/library", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        const data = await response.json() as { error?: string };
+        if (!response.ok) throw new Error(data.error || "Failed to save the local database.");
+        setDatabaseStatus("ready");
+      })
+      .catch((error) => {
+        setDatabaseStatus("error");
+        setToast(error instanceof Error ? error.message : "Failed to save the local database.");
+      });
+    return librarySaveQueue.current;
+  }
+
+  async function persistNote(paperId: string, content: string) {
+    try {
+      const response = await fetch("/api/notes", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paperId, content }),
+      });
+      const data = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(data.error || "Failed to save the note.");
+      setNotes((current) => current[paperId] === content ? current : { ...current, [paperId]: content });
+      setDatabaseStatus("ready");
+      return true;
+    } catch (error) {
+      setDatabaseStatus("error");
+      setToast(error instanceof Error ? error.message : "Failed to save the note.");
+      return false;
+    }
   }
 
   async function addPaper(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     let paperData = { ...draft };
+    let citationLookup = pendingCitationLookup;
+    let importedArxivId = normalizeArxivId(paperData.arxiv);
     if (!paperData.title.trim() && paperData.arxiv) {
-      const imported = await importArxiv(paperData.arxiv);
+      const imported = await importPaperLink(paperData.arxiv);
       if (!imported) return;
-      paperData = { ...paperData, ...imported, year: String(imported.year ?? paperData.year) };
+      paperData = {
+        ...paperData,
+        ...imported,
+        year: String(imported.year ?? paperData.year),
+        month: String(imported.month ?? paperData.month),
+      };
+      citationLookup = imported.citationLookup ?? null;
+      importedArxivId = normalizeArxivId(imported.arxivId || paperData.arxiv);
     }
     if (!paperData.title.trim()) {
       setArxivStatus("error");
-      setArxivMessage("arXiv 주소를 넣거나 논문 제목을 입력해주세요.");
+      setArxivMessage("Enter an arXiv or Semantic Scholar URL, or enter a paper title.");
+      return;
+    }
+
+    const importedSemanticScholarId = citationLookup?.semanticScholarId || paperData.semanticScholarId;
+    const duplicate = papers.find((paper) => {
+      const existingArxivId = normalizeArxivId(paper.arxivId || paper.arxiv);
+      return Boolean(
+        (importedArxivId && existingArxivId === importedArxivId)
+        || (importedSemanticScholarId && paper.semanticScholarId === importedSemanticScholarId),
+      );
+    });
+    if (duplicate) {
+      setArxivStatus("error");
+      setArxivMessage("This paper is already registered in Papermap.");
+      setSelectedId(duplicate.id);
       return;
     }
 
@@ -426,39 +1123,52 @@ export default function Home() {
       { x: 65, y: 95 }, { x: 65, y: 305 }, { x: 370, y: 55 }, { x: 70, y: 525 },
     ];
     const title = paperData.title.trim();
-    const customPapers = papers.filter((paper) => paper.custom);
+    const inferredDate = dateFromArxivIdentifier(importedArxivId || paperData.arxiv);
     const paper: Paper = {
       id: `custom-${Date.now()}`,
       shortTitle: title,
       title,
-      authors: paperData.authors || "저자 미입력",
-      year: Number(paperData.year) || new Date().getFullYear(),
+      authors: paperData.authors || "Authors not provided",
+      year: Number(paperData.year) || inferredDate?.year || new Date().getFullYear(),
+      month: Math.min(12, Math.max(1, Number(paperData.month) || inferredDate?.month || new Date().getMonth() + 1)),
       venue: paperData.venue || "arXiv preprint",
-      category: "모델",
-      abstract: paperData.abstract || "아직 abstract가 입력되지 않았습니다.",
+      abstract: paperData.abstract || "No abstract has been entered yet.",
       arxiv: paperData.arxiv || "#",
       pdf: paperData.pdf || "#",
-      citations: 0,
+      citations: citationLookup?.citationCount ?? 0,
       x: positions[positionIndex].x,
       y: positions[positionIndex].y,
       accent: "#5967D8",
       projectId,
+      read: false,
       custom: true,
+      semanticScholarId: importedSemanticScholarId,
+      arxivId: citationLookup?.arxivId || importedArxivId,
+      doi: citationLookup?.doi,
+      references: citationLookup?.references ?? [],
+      citationLookupStatus: citationLookup?.status,
     };
-    const nextCustom = [...customPapers, paper];
-    setPapers([...INITIAL_PAPERS, ...nextCustom]);
-    window.localStorage.setItem("papermap-custom-papers", JSON.stringify(nextCustom));
+    const nextPapers = [...papers, paper];
+    const matchedCitationCount = buildCitationEdges(nextPapers)
+      .filter((edge) => edge.from === paper.id || edge.to === paper.id)
+      .length;
+    setPapers(nextPapers);
+    void persistLibrary(projects, nextPapers);
     const initialNote = paperData.note;
     if (initialNote) {
       const nextNotes = { ...notes, [paper.id]: initialNote };
       setNotes(nextNotes);
-      window.localStorage.setItem("papermap-notes", JSON.stringify(nextNotes));
+      void persistNote(paper.id, initialNote);
     }
     setSelectedId(paper.id);
     setScopeId(projectId);
     setDetailOpen(true);
     setModalOpen(false);
-    setToast("arXiv 논문이 프로젝트에 추가되었습니다");
+    setToast(matchedCitationCount
+      ? `Added the paper and automatically connected it to ${matchedCitationCount} existing paper${matchedCitationCount === 1 ? "" : "s"}.`
+      : citationLookup?.status === "loaded"
+        ? `Saved the paper and ${citationLookup.references.length} references.`
+        : "Paper added to the project.");
     window.setTimeout(() => setToast(""), 2600);
   }
 
@@ -471,53 +1181,193 @@ export default function Home() {
     const project: Project = { id: `project-${Date.now()}`, name, color: colors[projects.length % colors.length] };
     const nextProjects = [...projects, project];
     setProjects(nextProjects);
-    window.localStorage.setItem("papermap-projects", JSON.stringify(nextProjects));
+    void persistLibrary(nextProjects, papers);
     setProjectModalOpen(false);
     setScopeId(project.id);
     setActiveView("graph");
     setDetailOpen(false);
-    setToast(`${name} 프로젝트를 만들었습니다`);
+    setToast(`Created the ${name} project.`);
     window.setTimeout(() => setToast(""), 2200);
+  }
+
+  function deleteProject(projectId: string) {
+    const project = projects.find((item) => item.id === projectId);
+    if (!project) return;
+    const projectPapers = papers.filter((paper) => paper.projectId === projectId);
+    const paperCountText = projectPapers.length
+      ? ` It contains ${projectPapers.length} paper${projectPapers.length === 1 ? "" : "s"}; their notes and graph connections will also be deleted.`
+      : " It is empty.";
+    const confirmed = window.confirm(`Delete “${project.name}”?${paperCountText}`);
+    if (!confirmed) return;
+
+    const deletedPaperIds = new Set(projectPapers.map((paper) => paper.id));
+    const nextProjects = projects.filter((item) => item.id !== projectId);
+    const nextPapers = papers.filter((paper) => !deletedPaperIds.has(paper.id));
+    const nextNotes = Object.fromEntries(Object.entries(notes).filter(([paperId]) => !deletedPaperIds.has(paperId)));
+
+    const nextScope = resolvedScopeId === projectId ? nextProjects[0]?.id ?? "" : resolvedScopeId;
+    const selectedWasDeleted = deletedPaperIds.has(selectedId);
+    const availablePapers = nextPapers.filter((paper) => paper.projectId === nextScope);
+    const nextSelected = selectedWasDeleted || resolvedScopeId === projectId ? availablePapers[0] : selected;
+
+    setProjects(nextProjects);
+    setPapers(nextPapers);
+    setNotes(nextNotes);
+    setScopeId(nextScope);
+    setProjectMenuOpen(false);
+    if (nextSelected) setSelectedId(nextSelected.id);
+    setDetailOpen(Boolean(nextSelected));
+    void persistLibrary(nextProjects, nextPapers);
+    setToast(projectPapers.length
+      ? `Deleted ${project.name} and ${projectPapers.length} paper${projectPapers.length === 1 ? "" : "s"}.`
+      : `Deleted ${project.name}.`);
+    window.setTimeout(() => setToast(""), 2400);
   }
 
   function movePaper(projectId: string) {
     const nextPapers = papers.map((paper) => paper.id === selected.id ? { ...paper, projectId } : paper);
     setPapers(nextPapers);
-    const assignments = Object.fromEntries(nextPapers.map((paper) => [paper.id, paper.projectId]));
-    window.localStorage.setItem("papermap-project-assignments", JSON.stringify(assignments));
-    window.localStorage.setItem("papermap-custom-papers", JSON.stringify(nextPapers.filter((paper) => paper.custom)));
-    if (scopeId !== "all") setScopeId(projectId);
-    setToast("논문을 다른 프로젝트로 옮겼습니다");
+    void persistLibrary(projects, nextPapers);
+    setScopeId(projectId);
+    setToast("Moved the paper to another project.");
     window.setTimeout(() => setToast(""), 2000);
   }
 
-  const citedBy = EDGES.filter((edge) => edge.from === selected.id)
+  function toggleReadStatus() {
+    if (!selected) return;
+    const nextPapers = papers.map((paper) => paper.id === selected.id
+      ? { ...paper, read: !paper.read }
+      : paper);
+    setPapers(nextPapers);
+    void persistLibrary(projects, nextPapers);
+  }
+
+  function openVenueEditor() {
+    if (!selected) return;
+    const conference = CONFERENCE_OPTIONS.some((option) => option.name === selected.venueConference)
+      ? selected.venueConference!
+      : "CVPR";
+    const conferenceOption = CONFERENCE_OPTIONS.find((option) => option.name === conference)!;
+    const recognition = selected.venueRecognition && conferenceOption.recognitions.includes(selected.venueRecognition)
+      ? selected.venueRecognition
+      : conferenceOption.recognitions[0];
+    setVenueDraft({
+      conference,
+      year: String(selected.venueYear ?? selected.year ?? new Date().getFullYear()),
+      recognition,
+    });
+    setVenueModalOpen(true);
+  }
+
+  function updateVenueConference(conference: ConferenceName) {
+    const recognition = CONFERENCE_OPTIONS.find((option) => option.name === conference)!.recognitions[0];
+    setVenueDraft((current) => ({ ...current, conference, recognition }));
+  }
+
+  function saveVenue(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selected) return;
+    const venueYear = Number(venueDraft.year);
+    const conferenceOption = CONFERENCE_OPTIONS.find((option) => option.name === venueDraft.conference)!;
+    if (!Number.isInteger(venueYear) || !VENUE_YEARS.includes(venueYear) || !conferenceOption.recognitions.includes(venueDraft.recognition)) {
+      setToast("Please review the venue information.");
+      return;
+    }
+
+    const nextPapers = papers.map((paper) => paper.id === selected.id
+      ? {
+        ...paper,
+        venueConference: venueDraft.conference,
+        venueYear,
+        venueRecognition: venueDraft.recognition,
+      }
+      : paper);
+    setPapers(nextPapers);
+    void persistLibrary(projects, nextPapers);
+    setVenueModalOpen(false);
+    setToast(`Saved ${venueDraft.conference} ${venueYear} · ${venueDraft.recognition}.`);
+    window.setTimeout(() => setToast(""), 2200);
+  }
+
+  function removeVenue() {
+    if (!selected) return;
+    const nextPapers = papers.map((paper) => paper.id === selected.id
+      ? { ...paper, venueConference: undefined, venueYear: undefined, venueRecognition: undefined }
+      : paper);
+    setPapers(nextPapers);
+    void persistLibrary(projects, nextPapers);
+    setVenueModalOpen(false);
+    setToast("Removed venue information.");
+    window.setTimeout(() => setToast(""), 1800);
+  }
+
+  function updatePublicationDate(field: "year" | "month", input: HTMLInputElement) {
+    if (!selected) return;
+    const value = Number(input.value);
+    const valid = field === "year"
+      ? Number.isInteger(value) && value >= 1900 && value <= 2100
+      : Number.isInteger(value) && value >= 1 && value <= 12;
+    if (!valid) {
+      input.value = String(selected[field]);
+      return;
+    }
+
+    const updatedPaper = { ...selected, [field]: value };
+    const nextPapers = papers.map((paper) => paper.id === selected.id ? updatedPaper : paper);
+    setPapers(nextPapers);
+    void persistLibrary(projects, nextPapers);
+    setToast(`Updated the publication date to ${formatPaperDate(updatedPaper)}.`);
+    window.setTimeout(() => setToast(""), 1800);
+  }
+
+  function deletePaper() {
+    if (!selected) return;
+    const confirmed = window.confirm(`Delete “${selected.shortTitle}”? Its saved notes and graph connections will also be deleted.`);
+    if (!confirmed) return;
+
+    const nextPapers = papers.filter((paper) => paper.id !== selected.id);
+    const nextNotes = { ...notes };
+    delete nextNotes[selected.id];
+
+    setPapers(nextPapers);
+    setNotes(nextNotes);
+    void persistLibrary(projects, nextPapers);
+
+    const remainingInScope = nextPapers.filter((paper) => paper.projectId === resolvedScopeId);
+    const nextSelected = remainingInScope[0];
+    if (nextSelected) setSelectedId(nextSelected.id);
+    setDetailOpen(Boolean(nextSelected));
+    setToast("Deleted the paper and its saved notes.");
+    window.setTimeout(() => setToast(""), 2200);
+  }
+
+  const citedBy = citationEdges.filter((edge) => edge.from === selectedId)
     .map((edge) => papers.find((paper) => paper.id === edge.to))
     .filter(Boolean) as Paper[];
-  const references = EDGES.filter((edge) => edge.to === selected.id)
+  const references = citationEdges.filter((edge) => edge.to === selectedId)
     .map((edge) => papers.find((paper) => paper.id === edge.from))
     .filter(Boolean) as Paper[];
 
   return (
     <main className="app-shell">
-      <aside className="rail" aria-label="주요 메뉴">
-        <button className="brand-mark" aria-label="Papermap 홈" onClick={() => { changeScope(projects[0]?.id ?? "foundation"); setActiveView("graph"); }}>
+      <aside className="rail" aria-label="Primary navigation">
+        <button className="brand-mark" aria-label="Papermap home" onClick={() => { changeScope(projects[0]?.id ?? "foundation"); setActiveView("graph"); }}>
           <span />
           <span />
           <span />
         </button>
         <nav className="rail-nav">
-          <button className={activeView === "graph" ? "active" : ""} onClick={() => setActiveView("graph")} aria-label="인용 그래프" title="인용 그래프">
+          <button className={activeView === "graph" ? "active" : ""} onClick={() => changeView("graph")} aria-label="Citation graph" title="Citation graph">
             <span className="nav-glyph graph-glyph" />
           </button>
-          <button className={activeView === "library" ? "active" : ""} onClick={() => setActiveView("library")} aria-label="논문 목록" title="논문 목록">
+          <button className={activeView === "library" ? "active" : ""} onClick={() => changeView("library")} aria-label="Paper library" title="Paper library">
             <span className="nav-glyph list-glyph" />
           </button>
-          <button className={scopeId === "all" ? "scope-active" : ""} onClick={() => { changeScope("all"); setActiveView("graph"); }} aria-label="전체 논문 그래프" title="전체 논문 그래프">
-            <span className="nav-glyph all-glyph" />
+          <button className={activeView === "recommendations" ? "active" : ""} onClick={() => changeView("recommendations")} aria-label="Paper recommendations" title="Paper recommendations">
+            <span className="nav-glyph recommend-glyph">✦</span>
           </button>
         </nav>
-        <button className="avatar" aria-label="프로필">SW</button>
+        <button className="avatar" aria-label="Profile">SW</button>
       </aside>
 
       <section className="app-main">
@@ -525,171 +1375,283 @@ export default function Home() {
           <div className="project-heading project-switcher">
             <span className="eyebrow">MY RESEARCH MAP</span>
             <button className="project-title" onClick={() => setProjectMenuOpen((open) => !open)} aria-expanded={projectMenuOpen}>
-              {scopeId === "all" ? "All papers" : currentProject?.name ?? "Project"} <span aria-hidden>⌄</span>
+              {currentProject?.name ?? "Project"} <span aria-hidden>⌄</span>
             </button>
             {projectMenuOpen && (
               <div className="project-menu">
-                <span className="menu-label">LIBRARY</span>
-                <button className={scopeId === "all" ? "active" : ""} onClick={() => changeScope("all")}>
-                  <i className="all-project-dot">∞</i><span><strong>All papers</strong><small>{papers.length} papers</small></span><b>{scopeId === "all" ? "✓" : ""}</b>
-                </button>
-                <span className="menu-label project-list-label">PROJECTS</span>
+                <span className="menu-label">PROJECTS</span>
                 {projects.map((project) => (
-                  <button key={project.id} className={scopeId === project.id ? "active" : ""} onClick={() => changeScope(project.id)}>
-                    <i style={{ background: project.color }} /><span><strong>{project.name}</strong><small>{papers.filter((paper) => paper.projectId === project.id).length} papers</small></span><b>{scopeId === project.id ? "✓" : ""}</b>
-                  </button>
+                  <div key={project.id} className={`project-menu-row ${resolvedScopeId === project.id ? "active" : ""}`}>
+                    <button className="project-menu-select" onClick={() => changeScope(project.id)}>
+                      <i style={{ background: project.color }} /><span><strong>{project.name}</strong><small>{papers.filter((paper) => paper.projectId === project.id).length} papers</small></span><b>{resolvedScopeId === project.id ? "✓" : ""}</b>
+                    </button>
+                    <button className="delete-project-button" onClick={() => deleteProject(project.id)} aria-label={`Delete ${project.name}`} title="Delete project">×</button>
+                  </div>
                 ))}
-                <button className="new-project-button" onClick={() => { setProjectMenuOpen(false); setProjectModalOpen(true); }}><i>＋</i><span><strong>새 프로젝트</strong><small>연구 주제별로 분류하기</small></span></button>
+                <button className="new-project-button" onClick={() => { setProjectMenuOpen(false); setProjectModalOpen(true); }}><i>＋</i><span><strong>New project</strong><small>Organize papers by research topic</small></span></button>
               </div>
             )}
           </div>
           <label className="search-box">
             <span aria-hidden>⌕</span>
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="논문, 저자, venue 검색" aria-label="논문 검색" />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search papers, authors, or venues" aria-label="Search papers" />
             <kbd>⌘ K</kbd>
           </label>
-          <button className="add-button" onClick={openPaperModal}><span>＋</span> 논문 추가</button>
+          <button className="add-button" onClick={openPaperModal} disabled={databaseStatus === "loading"}><span>＋</span> Add paper</button>
         </header>
 
-        <div className={`workspace ${detailOpen ? "with-detail" : ""}`}>
+        <div
+          ref={workspaceRef}
+          className={`workspace ${detailOpen && activeView !== "recommendations" ? "with-detail" : ""} ${isResizingDetail ? "is-resizing-detail" : ""}`}
+          style={{ "--detail-panel-width": `${detailPanelWidth}px` } as CSSProperties}
+        >
           <section className="content-pane">
             <div className="content-header">
               <div>
-                <h1>{scopeId === "all" ? activeView === "graph" ? "All papers · Citation map" : "All papers" : activeView === "graph" ? "Citation map" : "Project papers"}</h1>
-                <p>{scopeId === "all" ? activeView === "graph" ? "모든 프로젝트를 가로질러 논문이 인용되는 방향을 탐색하세요." : "모든 프로젝트의 논문을 한곳에서 검색하고 관리하세요." : activeView === "graph" ? `${currentProject?.name ?? "이 프로젝트"} 안에서 아이디어가 이어지는 흐름을 탐색하세요.` : `${currentProject?.name ?? "이 프로젝트"}에 모아둔 논문을 한눈에 확인하세요.`}</p>
+                <h1>{activeView === "recommendations" ? "Paper recommendations" : activeView === "graph" ? "Citation map" : "Project papers"}</h1>
+                <p>{activeView === "recommendations"
+                  ? `References cited by ${currentProject?.name ?? "this project"}, ranked by the number of papers in this project that cite them.`
+                  : activeView === "graph" ? `Explore ${currentProject?.name ?? "this project"} papers in publication order. Drag the empty canvas to pan.` : `View every paper saved in ${currentProject?.name ?? "this project"}.`}</p>
               </div>
               <div className="map-stats">
-                <span>{scopedPapers.length} papers</span>
+                <span>{activeView === "recommendations" ? `${recommendations.length} recommendations` : `${scopedPapers.length} papers`}</span>
                 <i />
-                <span>{scopedEdges.length} citations</span>
+                <span>{activeView === "recommendations"
+                  ? `${recommendations.filter((paper) => normalizeArxivId(paper.arxivId)).length} arXiv links`
+                  : hierarchicalView && activeView === "graph"
+                    ? `${displayEdges.length} hierarchy links`
+                    : `${scopedEdges.length} citations`}</span>
               </div>
-            </div>
-
-            <div className="filter-row" aria-label="논문 유형 필터">
-              {categories.map((item) => (
-                <button key={item} className={category === item ? "active" : ""} onClick={() => setCategory(item)}>{item}</button>
-              ))}
-              <span className="filter-spacer" />
-              <span className="result-count">{visiblePapers.length}개 표시 중</span>
             </div>
 
             {activeView === "graph" ? (
-              <div className="graph-viewport">
-                <div className="graph-toolbar" aria-label="그래프 확대 축소">
-                  <button onClick={() => setZoom((value) => Math.min(1.2, value + 0.1))} aria-label="확대">＋</button>
+              <div
+                ref={graphViewportRef}
+                className={`graph-viewport ${isPanning ? "is-panning" : ""}`}
+                onPointerDown={startMapPan}
+                onPointerMove={moveMapPan}
+                onPointerUp={endMapPan}
+                onPointerCancel={endMapPan}
+                aria-label="Citation map ordered by publication date. Drag the empty canvas to pan."
+              >
+                <div className="graph-toolbar" aria-label="Graph controls">
+                  <button onClick={() => setZoom((value) => Math.min(1.2, value + 0.1))} aria-label="Zoom in">＋</button>
                   <span>{Math.round(zoom * 100)}%</span>
-                  <button onClick={() => setZoom((value) => Math.max(0.7, value - 0.1))} aria-label="축소">−</button>
-                  <button onClick={() => setZoom(1)} aria-label="크기 초기화">↗</button>
+                  <button onClick={() => setZoom((value) => Math.max(0.7, value - 0.1))} aria-label="Zoom out">−</button>
+                  <button onClick={() => setZoom(1)} aria-label="Reset zoom">↗</button>
+                  <button
+                    type="button"
+                    className={`hierarchy-toggle ${hierarchicalView ? "active" : ""}`}
+                    onClick={() => setHierarchicalView((value) => !value)}
+                    aria-pressed={hierarchicalView}
+                    title="Organize citation relationships around the selected paper and show only links between adjacent levels"
+                  >
+                    <i aria-hidden="true">↳</i>
+                    <b>Hierarchy</b>
+                  </button>
                 </div>
-                <div className="citation-legend" aria-label="인용 화살표 방향 설명">
-                  <span><i /> CITATION DIRECTION</span>
-                  <strong>Attention <b>→</b> BERT</strong>
-                  <small>BERT가 Attention을 인용</small>
-                </div>
-                <div className="graph-stage" style={{ transform: `scale(${zoom})` }}>
-                  <div className="era-label era-one">FOUNDATIONS · 2014–2016</div>
-                  <div className="era-label era-two">TRANSFORMERS · 2017–2018</div>
-                  <div className="era-label era-three">SCALE · 2019–2021</div>
-                  {scopedEdges.map((edge) => <CitationEdge key={`${edge.from}-${edge.to}`} edge={edge} papers={scopedPapers} selectedId={selectedId} />)}
-                  {scopedPapers.map((paper) => {
+                <div className="graph-stage" style={{ transform: `scale(${zoom})`, width: graphLayout.width, height: graphLayout.height }}>
+                  {displayEdges.map((edge) => <CitationEdge key={`${edge.from}-${edge.to}`} edge={edge} papers={graphPapers} selectedId={selectedId} highlightAll={hierarchicalView} />)}
+                  {graphPapers.map((paper) => {
                     const isVisible = visiblePapers.some((item) => item.id === paper.id);
-                    const isRelated = relatedIds.has(paper.id);
+                    const isCitedReference = citedReferenceIds.has(paper.id);
+                    const isCitingPaper = citingPaperIds.has(paper.id);
                     return (
                       <button
                         key={paper.id}
-                        className={`paper-node ${paper.id === selectedId ? "is-selected" : ""} ${isRelated ? "is-related" : ""} ${!isVisible ? "is-hidden" : ""}`}
+                        data-paper-id={paper.id}
+                        className={`paper-node ${paper.id === selectedId ? "is-selected" : ""} ${paper.read ? "is-read" : ""} ${isCitedReference ? "is-cited-reference" : ""} ${isCitingPaper ? "is-citing-paper" : ""} ${!isVisible ? "is-hidden" : ""}`}
                         style={{ left: paper.x, top: paper.y, "--node-accent": paper.accent } as React.CSSProperties}
                         onClick={() => selectPaper(paper.id)}
                         aria-pressed={paper.id === selectedId}
+                        title={paper.read ? "Read paper" : undefined}
                       >
-                        <span className="node-topline"><i /> {paper.venue}</span>
+                        <span className="node-topline"><i /> {primaryVenue(paper)}</span>
                         <strong>{paper.shortTitle}</strong>
-                        <span className="node-meta">{paper.year} · {scopeId === "all" ? projects.find((project) => project.id === paper.projectId)?.name ?? "미분류" : paper.category}</span>
+                        <span className="node-meta">{formatPaperDate(paper)}</span>
                       </button>
                     );
                   })}
                   {!scopedPapers.length && (
                     <div className="empty-project">
                       <span>＋</span>
-                      <h3>첫 논문을 추가해보세요</h3>
-                      <p>arXiv 주소 하나면 논문 정보가 자동으로 채워집니다.</p>
-                      <button onClick={openPaperModal}>논문 추가</button>
+                      <h3>Add your first paper</h3>
+                      <p>An arXiv URL is enough to fill in the paper details automatically.</p>
+                      <button onClick={openPaperModal}>Add paper</button>
                     </div>
                   )}
                 </div>
               </div>
-            ) : (
+            ) : activeView === "library" ? (
               <div className="library-list">
-                <div className="library-labels"><span>논문</span><span>프로젝트</span><span>Venue</span><span>연도</span><span>인용</span></div>
+                <div className="library-labels"><span>Paper</span><span>Project</span><span>Venue</span><span>Date</span><span>Citations</span></div>
                 {visiblePapers.map((paper) => (
                   <button key={paper.id} className={`library-row ${paper.id === selectedId ? "active" : ""}`} onClick={() => selectPaper(paper.id)}>
                     <span className="paper-identity"><i style={{ background: paper.accent }}>{initials(paper.title)}</i><span><strong>{paper.shortTitle}</strong><small>{paper.authors}</small></span></span>
-                    <span className="project-cell"><i style={{ background: projects.find((project) => project.id === paper.projectId)?.color }} />{projects.find((project) => project.id === paper.projectId)?.name ?? "미분류"}</span>
-                    <span className="venue-cell">{paper.venue}</span>
-                    <span>{paper.year}</span>
+                    <span className="project-cell"><i style={{ background: projects.find((project) => project.id === paper.projectId)?.color }} />{projects.find((project) => project.id === paper.projectId)?.name ?? "Unassigned"}</span>
+                    <span className="venue-cell">{primaryVenue(paper)}</span>
+                    <span>{formatPaperDate(paper)}</span>
                     <span>{paper.citations ? `${Math.round(paper.citations / 1000)}k` : "—"}</span>
                   </button>
                 ))}
               </div>
+            ) : (
+              <div className="recommendation-list">
+                {visibleRecommendations.map((recommendation, index) => {
+                  const arxivId = normalizeArxivId(recommendation.arxivId);
+                  const arxivUrl = arxivId ? `https://arxiv.org/abs/${arxivId}` : "";
+                  const semanticScholarUrl = recommendation.semanticScholarId
+                    ? `https://www.semanticscholar.org/paper/${recommendation.semanticScholarId}`
+                    : "";
+                  return (
+                    <article className="recommendation-card" key={recommendation.semanticScholarId || recommendation.arxivId || recommendation.doi || recommendation.title}>
+                      <span className="recommendation-rank">{String(index + 1).padStart(2, "0")}</span>
+                      <div className="recommendation-copy">
+                        <div className="recommendation-tags">
+                          <span>{recommendation.citedByCount} PROJECT CITATIONS</span>
+                          {arxivId && <span className="has-arxiv">arXiv {arxivId}</span>}
+                        </div>
+                        <h2>{recommendation.title || "Untitled paper"}</h2>
+                        <p>{recommendation.citingPaperTitles.slice(0, 3).join(" · ")}{recommendation.citingPaperTitles.length > 3 ? ` + ${recommendation.citingPaperTitles.length - 3} more` : ""} cite this paper</p>
+                      </div>
+                      <div className="recommendation-count"><strong>{recommendation.citedByCount}</strong><span>Cited by<br />project papers</span></div>
+                      <div className="recommendation-actions">
+                        {arxivUrl && <a href={arxivUrl} target="_blank" rel="noreferrer">arXiv ↗</a>}
+                        {!arxivUrl && semanticScholarUrl && <a href={semanticScholarUrl} target="_blank" rel="noreferrer">Semantic Scholar ↗</a>}
+                        {(arxivUrl || semanticScholarUrl) && <button onClick={() => openRecommendedPaper(recommendation)}>Add to project</button>}
+                      </div>
+                    </article>
+                  );
+                })}
+                {!visibleRecommendations.length && (
+                  <div className="recommendation-empty">
+                    <span>✦</span>
+                    <h2>No recommendations yet</h2>
+                    <p>{query ? "No recommended papers match your search." : "Add a paper with Semantic Scholar references to see recommendations here."}</p>
+                  </div>
+                )}
+              </div>
             )}
           </section>
 
-          {detailOpen && selected && (
-            <aside className="detail-panel" aria-label="선택한 논문 상세">
+          {activeView !== "recommendations" && detailOpen && selected && (
+            <button
+              type="button"
+              className="detail-resizer"
+              role="separator"
+              aria-label="Resize details panel"
+              aria-orientation="vertical"
+              aria-controls="paper-detail-panel"
+              aria-valuemin={320}
+              aria-valuemax={620}
+              aria-valuenow={detailPanelWidth}
+              title="Drag to resize the details panel"
+              onPointerDown={startDetailResize}
+              onPointerMove={moveDetailResize}
+              onPointerUp={endDetailResize}
+              onPointerCancel={endDetailResize}
+              onKeyDown={resizeDetailWithKeyboard}
+            />
+          )}
+
+          {activeView !== "recommendations" && detailOpen && selected && (
+            <aside ref={detailPanelRef} id="paper-detail-panel" className="detail-panel" aria-label="Selected paper details">
               <div className="detail-topline">
-                <span className="status-pill"><i /> 읽음</span>
-                <button className="close-detail" onClick={() => setDetailOpen(false)} aria-label="상세 패널 닫기">×</button>
+                <button
+                  type="button"
+                  className={`status-pill ${selected.read ? "is-read" : ""}`}
+                  onClick={toggleReadStatus}
+                  aria-pressed={Boolean(selected.read)}
+                  title="Toggle read status"
+                >
+                  <i /> {selected.read ? "Read" : "Unread"}
+                </button>
+                <div className="detail-top-actions">
+                  <button className="delete-paper" onClick={deletePaper}>Delete paper</button>
+                  <button className="close-detail" onClick={() => setDetailOpen(false)} aria-label="Close details panel">×</button>
+                </div>
               </div>
-              <span className="venue-badge">{selected.venue}</span>
+              <div className="venue-badge-row">
+                {selected.venueConference && selected.venueYear && selected.venueRecognition ? (
+                  <button
+                    type="button"
+                    className={`assigned-venue-badge ${/(Best|Outstanding|Distinguished|Honorable)/.test(selected.venueRecognition) ? "is-award" : /Oral/.test(selected.venueRecognition) ? "is-oral" : /(Highlight|Spotlight)/.test(selected.venueRecognition) ? "is-highlight" : ""}`}
+                    onClick={openVenueEditor}
+                    title="Edit venue information"
+                  >
+                    <strong>{selected.venueConference} {selected.venueYear}</strong>
+                    <small>{selected.venueRecognition}</small>
+                  </button>
+                ) : (
+                  <>
+                    <span className="venue-badge">{selected.venue}</span>
+                    <button type="button" className="add-venue-badge" onClick={openVenueEditor} title="Add venue information">
+                      <b>＋</b> Venue
+                    </button>
+                  </>
+                )}
+              </div>
               <h2>{selected.title}</h2>
               <p className="authors">{selected.authors}</p>
               <div className="paper-facts">
-                <span><small>발표 연도</small><strong>{selected.year}</strong></span>
+                <span><small>Publication date</small><strong>{formatPaperDate(selected)}</strong></span>
                 <span><small>Citations</small><strong>{selected.citations ? new Intl.NumberFormat("en", { notation: "compact" }).format(selected.citations) : "—"}</strong></span>
-                <span><small>Type</small><strong>{selected.category}</strong></span>
               </div>
 
               <label className="project-assignment">
-                <span><small>PROJECT</small><strong>이 논문이 속한 프로젝트</strong></span>
-                <select value={selected.projectId} onChange={(event) => movePaper(event.target.value)} aria-label="논문 프로젝트 이동">
+                <span><small>PROJECT</small><strong>Project containing this paper</strong></span>
+                <select value={selected.projectId} onChange={(event) => movePaper(event.target.value)} aria-label="Move paper to another project">
                   {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
                 </select>
               </label>
 
-              <section className="detail-section">
-                <div className="section-heading"><h3>Abstract</h3><button title="Abstract 복사" onClick={() => { navigator.clipboard?.writeText(selected.abstract); setToast("Abstract를 복사했습니다"); window.setTimeout(() => setToast(""), 1800); }}>복사</button></div>
+              <div className="publication-date-editor">
+                <span><small>PUBLICATION DATE</small><strong>Graph sorting date</strong></span>
+                <div>
+                  <label>Year<input key={`${selected.id}-year-${selected.year}`} defaultValue={selected.year} type="number" min="1900" max="2100" onBlur={(event) => updatePublicationDate("year", event.currentTarget)} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>
+                  <b>.</b>
+                  <label>Month<input key={`${selected.id}-month-${selected.month}`} defaultValue={selected.month} type="number" min="1" max="12" onBlur={(event) => updatePublicationDate("month", event.currentTarget)} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>
+                </div>
+              </div>
+
+              <section className="detail-section abstract-section">
+                <div className="section-heading"><h3>Abstract</h3><button title="Copy abstract" onClick={() => { navigator.clipboard?.writeText(selected.abstract); setToast("Abstract copied"); window.setTimeout(() => setToast(""), 1800); }}>Copy</button></div>
                 <p>{selected.abstract}</p>
               </section>
 
               <section className="detail-section link-section">
                 <h3>Links</h3>
                 <div className="paper-links">
-                  <a href={selected.arxiv} target="_blank" rel="noreferrer"><span>arXiv</span><small>초록 페이지</small><b>↗</b></a>
-                  <a href={selected.pdf} target="_blank" rel="noreferrer"><span>PDF</span><small>원문 열기</small><b>↗</b></a>
+                  {selectedArxivUrl && <a href={selectedArxivUrl} target="_blank" rel="noreferrer"><span>arXiv</span><small>Abstract page</small><b>↗</b></a>}
+                  {selectedSemanticScholarUrl && <a href={selectedSemanticScholarUrl} target="_blank" rel="noreferrer"><span>Semantic Scholar</span><small>Paper details</small><b>↗</b></a>}
+                  {selectedPdfUrl && <a href={selectedPdfUrl} target="_blank" rel="noreferrer"><span>PDF</span><small>Open paper</small><b>↗</b></a>}
                 </div>
               </section>
 
-              <section className="detail-section note-section">
-                <div className="section-heading"><h3>My notes</h3><span className={`save-state ${saved ? "saved" : ""}`}><i /> {saved ? "저장됨" : "저장 중"}</span></div>
-                <textarea
-                  value={notes[selected.id] ?? ""}
-                  onChange={(event) => updateNote(event.target.value)}
-                  placeholder="핵심 아이디어, 다시 볼 내용, 내 연구와의 연결점을 기록하세요…"
-                  aria-label={`${selected.title} 메모`}
-                />
-                <p className="local-note">이 기기의 브라우저에 자동 저장됩니다.</p>
-              </section>
+              <PaperNoteEditor
+                key={selected.id}
+                paperId={selected.id}
+                paperTitle={selected.title}
+                initialValue={notes[selected.id] ?? ""}
+                onSave={persistNote}
+              />
 
               <section className="detail-section relationship-section">
                 <h3>Connections</h3>
+                {selected.citationLookupStatus === "loaded" && (
+                  <div className="citation-sync is-synced"><i>✓</i><span><strong>Semantic Scholar synced</strong><small>Saved {selected.references?.length ?? 0} references · {references.length} connected in this map</small></span></div>
+                )}
+                {selected.citationLookupStatus === "unavailable" && (
+                  <div className="citation-sync"><i>!</i><span><strong>Citation data unavailable</strong><small>The paper was saved, but Semantic Scholar citation data could not be retrieved.</small></span></div>
+                )}
                 <div className="connection-group">
-                  <span>이 논문을 발전시킨 논문 · {citedBy.length}</span>
-                  {citedBy.slice(0, 3).map((paper) => <button key={paper.id} onClick={() => selectPaper(paper.id)}><i style={{ background: paper.accent }}>{initials(paper.title)}</i><span>{paper.shortTitle}<small>{paper.year} · {paper.venue}</small></span><b>›</b></button>)}
-                  {!citedBy.length && <p>맵에 연결된 후속 논문이 없습니다.</p>}
+                  <span>Papers that build on this one · {citedBy.length}</span>
+                  {citedBy.slice(0, 3).map((paper) => <button key={paper.id} onClick={() => selectPaper(paper.id)}><i style={{ background: paper.accent }}>{initials(paper.title)}</i><span>{paper.shortTitle}<small>{formatPaperDate(paper)} · {primaryVenue(paper)}</small></span><b>›</b></button>)}
+                  {!citedBy.length && <p>No later papers are connected in this map.</p>}
                 </div>
                 <div className="connection-group">
-                  <span>이 논문이 참고한 논문 · {references.length}</span>
-                  {references.slice(0, 3).map((paper) => <button key={paper.id} onClick={() => selectPaper(paper.id)}><i style={{ background: paper.accent }}>{initials(paper.title)}</i><span>{paper.shortTitle}<small>{paper.year} · {paper.venue}</small></span><b>›</b></button>)}
+                  <span>Papers cited by this one · {references.length}</span>
+                  {references.slice(0, 3).map((paper) => <button key={paper.id} onClick={() => selectPaper(paper.id)}><i style={{ background: paper.accent }}>{initials(paper.title)}</i><span>{paper.shortTitle}<small>{formatPaperDate(paper)} · {primaryVenue(paper)}</small></span><b>›</b></button>)}
                 </div>
               </section>
             </aside>
@@ -697,29 +1659,30 @@ export default function Home() {
         </div>
       </section>
 
-      {!detailOpen && <button className="reopen-detail" onClick={() => setDetailOpen(true)}>선택 논문 열기 <span>›</span></button>}
+      {activeView !== "recommendations" && !detailOpen && selected && <button className="reopen-detail" onClick={() => setDetailOpen(true)}>Open selected paper <span>›</span></button>}
 
       {modalOpen && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) setModalOpen(false); }}>
           <form className="paper-modal" onSubmit={addPaper}>
-            <div className="modal-heading"><div><span className="eyebrow">ADD TO PROJECT</span><h2>새 논문 추가</h2><p>arXiv 주소를 붙여 넣으면 논문 정보가 자동으로 채워집니다.</p></div><button type="button" onClick={() => setModalOpen(false)} aria-label="닫기">×</button></div>
+            <div className="modal-heading"><div><span className="eyebrow">ADD TO PROJECT</span><h2>Add a paper</h2><p>Paste an arXiv or Semantic Scholar URL to load metadata and references and connect it to papers already in your map.</p></div><button type="button" onClick={() => setModalOpen(false)} aria-label="Close">×</button></div>
             <div className="arxiv-import-box">
-              <div className="arxiv-mark">arXiv</div>
-              <label><span>ARXIV URL</span><input value={draft.arxiv} onChange={(event) => updateDraft("arxiv", event.target.value)} autoFocus placeholder="https://arxiv.org/abs/1706.03762" /></label>
-              <button type="button" onClick={() => void importArxiv(draft.arxiv)} disabled={arxivStatus === "loading"}>{arxivStatus === "loading" ? "불러오는 중" : "정보 불러오기"}</button>
+              <div className="arxiv-mark">LINK</div>
+              <label><span>PAPER URL</span><input value={draft.arxiv} onChange={(event) => updateDraft("arxiv", event.target.value)} autoFocus placeholder="arXiv or Semantic Scholar paper URL" /></label>
+              <button type="button" onClick={() => void importPaperLink(draft.arxiv)} disabled={arxivStatus === "loading"}>{arxivStatus === "loading" ? "Loading…" : "Load details"}</button>
             </div>
-            {arxivMessage && <div className={`import-status ${arxivStatus}`}><i>{arxivStatus === "loaded" ? "✓" : arxivStatus === "error" ? "!" : "·"}</i>{arxivMessage}</div>}
+            {arxivMessage && <div className={`import-status ${arxivStatus} ${pendingCitationLookup?.status === "unavailable" ? "citation-unavailable" : ""}`}><i>{arxivStatus === "loaded" && pendingCitationLookup?.status !== "unavailable" ? "✓" : arxivStatus === "error" || pendingCitationLookup?.status === "unavailable" ? "!" : "·"}</i>{arxivMessage}</div>}
             <div className="form-grid">
-              <label className="full-field"><span>논문 제목 *</span><input value={draft.title} onChange={(event) => updateDraft("title", event.target.value)} placeholder="arXiv에서 자동으로 불러오거나 직접 입력하세요" /></label>
-              <label><span>저자</span><input value={draft.authors} onChange={(event) => updateDraft("authors", event.target.value)} placeholder="Patrick Lewis 외 5명" /></label>
-              <label><span>프로젝트</span><select value={draft.projectId} onChange={(event) => updateDraft("projectId", event.target.value)}>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+              <label className="full-field"><span>Paper title *</span><input value={draft.title} onChange={(event) => updateDraft("title", event.target.value)} placeholder="Load it from a paper URL or enter it manually" /></label>
+              <label><span>Authors</span><input value={draft.authors} onChange={(event) => updateDraft("authors", event.target.value)} placeholder="Patrick Lewis et al." /></label>
+              <label><span>Project</span><select value={draft.projectId} onChange={(event) => updateDraft("projectId", event.target.value)}>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
               <label><span>Venue</span><input value={draft.venue} onChange={(event) => updateDraft("venue", event.target.value)} placeholder="arXiv preprint" /></label>
-              <label><span>발표 연도</span><input value={draft.year} onChange={(event) => updateDraft("year", event.target.value)} type="number" min="1900" max="2100" placeholder="2020" /></label>
-              <label className="full-field"><span>PDF 링크</span><input value={draft.pdf} onChange={(event) => updateDraft("pdf", event.target.value)} type="url" placeholder="https://arxiv.org/pdf/..." /></label>
-              <label className="full-field"><span>Abstract</span><textarea value={draft.abstract} onChange={(event) => updateDraft("abstract", event.target.value)} rows={4} placeholder="논문의 abstract 또는 나만의 짧은 요약" /></label>
-              <label className="full-field"><span>첫 메모</span><textarea value={draft.note} onChange={(event) => updateDraft("note", event.target.value)} rows={3} placeholder="왜 읽었는지, 어떤 점이 중요한지 기록하세요." /></label>
+              <label><span>Publication year</span><input value={draft.year} onChange={(event) => updateDraft("year", event.target.value)} type="number" min="1900" max="2100" placeholder="2020" /></label>
+              <label><span>Publication month</span><input value={draft.month} onChange={(event) => updateDraft("month", event.target.value)} type="number" min="1" max="12" placeholder="5" /></label>
+              <label className="full-field"><span>PDF URL</span><input value={draft.pdf} onChange={(event) => updateDraft("pdf", event.target.value)} type="url" placeholder="https://arxiv.org/pdf/..." /></label>
+              <label className="full-field"><span>Abstract</span><textarea value={draft.abstract} onChange={(event) => updateDraft("abstract", event.target.value)} rows={4} placeholder="The paper abstract or your own short summary" /></label>
+              <label className="full-field"><span>Initial note</span><textarea value={draft.note} onChange={(event) => updateDraft("note", event.target.value)} rows={3} placeholder="Record why you are reading it and what matters." /></label>
             </div>
-            <div className="modal-actions"><button type="button" onClick={() => setModalOpen(false)}>취소</button><button type="submit" disabled={arxivStatus === "loading"}>{arxivStatus === "loading" ? "정보 확인 중…" : "프로젝트에 추가"}</button></div>
+            <div className="modal-actions"><button type="button" onClick={() => setModalOpen(false)}>Cancel</button><button type="submit" disabled={arxivStatus === "loading"}>{arxivStatus === "loading" ? "Checking details…" : "Add to project"}</button></div>
           </form>
         </div>
       )}
@@ -727,10 +1690,59 @@ export default function Home() {
       {projectModalOpen && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) setProjectModalOpen(false); }}>
           <form className="project-modal" onSubmit={createProject}>
-            <div className="modal-heading"><div><span className="eyebrow">NEW RESEARCH SPACE</span><h2>새 프로젝트</h2><p>연구 주제나 읽기 목표별로 논문을 나눠 관리하세요.</p></div><button type="button" onClick={() => setProjectModalOpen(false)} aria-label="닫기">×</button></div>
-            <label><span>프로젝트 이름</span><input name="projectName" required autoFocus placeholder="예: Retrieval-Augmented Generation" /></label>
-            <div className="project-preview"><i /><span><strong>새 citation map</strong><small>논문을 추가하면 관계가 이곳에 나타납니다.</small></span></div>
-            <div className="modal-actions"><button type="button" onClick={() => setProjectModalOpen(false)}>취소</button><button type="submit">프로젝트 만들기</button></div>
+            <div className="modal-heading"><div><span className="eyebrow">NEW RESEARCH SPACE</span><h2>New project</h2><p>Organize papers by research topic or reading goal.</p></div><button type="button" onClick={() => setProjectModalOpen(false)} aria-label="Close">×</button></div>
+            <label><span>Project name</span><input name="projectName" required autoFocus placeholder="e.g. Retrieval-Augmented Generation" /></label>
+            <div className="project-preview"><i /><span><strong>New citation map</strong><small>Connections will appear here as you add papers.</small></span></div>
+            <div className="modal-actions"><button type="button" onClick={() => setProjectModalOpen(false)}>Cancel</button><button type="submit">Create project</button></div>
+          </form>
+        </div>
+      )}
+
+      {venueModalOpen && selected && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) setVenueModalOpen(false); }}>
+          <form className="venue-modal" onSubmit={saveVenue} aria-label={`${selected.title} venue information`}>
+            <div className="modal-heading">
+              <div><span className="eyebrow">PUBLICATION VENUE</span><h2>Venue information</h2><p>Record the conference, year, and presentation or award category.</p></div>
+              <button type="button" onClick={() => setVenueModalOpen(false)} aria-label="Close">×</button>
+            </div>
+            <div className="venue-form-grid">
+              <label>
+                <span>Conference</span>
+                <select value={venueDraft.conference} onChange={(event) => updateVenueConference(event.target.value as ConferenceName)} autoFocus>
+                  {CONFERENCE_OPTIONS.map((option) => <option key={option.name} value={option.name}>{option.name}</option>)}
+                </select>
+              </label>
+              <label>
+                <span>Year</span>
+                <select value={venueDraft.year} onChange={(event) => setVenueDraft((current) => ({ ...current, year: event.target.value }))}>
+                  {VENUE_YEARS.map((year) => <option key={year} value={year}>{year}</option>)}
+                </select>
+              </label>
+            </div>
+            <fieldset className="recognition-picker">
+              <legend>Presentation or award category</legend>
+              <div>
+                {CONFERENCE_OPTIONS.find((option) => option.name === venueDraft.conference)!.recognitions.map((recognition) => (
+                  <label key={recognition} className={venueDraft.recognition === recognition ? "selected" : ""}>
+                    <input
+                      type="radio"
+                      name="recognition"
+                      value={recognition}
+                      checked={venueDraft.recognition === recognition}
+                      onChange={() => setVenueDraft((current) => ({ ...current, recognition }))}
+                    />
+                    <span><strong>{recognition}</strong><small>{RECOGNITION_DESCRIPTIONS[recognition]}</small></span>
+                    <i>✓</i>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <p className="venue-modal-note">Options reflect the common presentation and official award categories for each conference.</p>
+            <div className={`modal-actions ${selected.venueConference ? "with-delete" : ""}`}>
+              {selected.venueConference && <button type="button" className="remove-venue-button" onClick={removeVenue}>Remove venue information</button>}
+              <button type="button" onClick={() => setVenueModalOpen(false)}>Cancel</button>
+              <button type="submit">Save</button>
+            </div>
           </form>
         </div>
       )}

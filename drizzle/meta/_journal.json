@@ -1,5 +1,27 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "entries": []
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1785845100225,
+      "tag": "0000_wet_korvac",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1785847383128,
+      "tag": "0001_shallow_tempest",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1785848772004,
+      "tag": "0002_windy_obadiah_stane",
+      "breakpoints": true
+    }
+  ]
 }

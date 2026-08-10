@@ -22,7 +22,7 @@ export async function generateMetadata(): Promise<Metadata> {
   return {
     metadataBase,
     title: "Papermap — Citation-based research library",
-    description: "인용 관계로 논문을 연결하고, 읽은 내용과 생각을 기록하는 개인 연구 라이브러리.",
+    description: "A personal research library for connecting papers through citations and recording what you read and think.",
     openGraph: {
       title: "Papermap",
       description: "Read · Connect · Remember",
@@ -40,7 +40,7 @@ export async function generateMetadata(): Promise<Metadata> {
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="ko">
+    <html lang="en">
       <body className={`${geistSans.variable} ${geistMono.variable}`}>{children}</body>
     </html>
   );

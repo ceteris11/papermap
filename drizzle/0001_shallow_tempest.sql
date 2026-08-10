@@ -1,0 +1,1 @@
+ALTER TABLE `papers` ADD `read` integer DEFAULT false NOT NULL;

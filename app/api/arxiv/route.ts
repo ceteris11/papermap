@@ -1,4 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
+import { semanticScholarFetch, semanticScholarHeaders } from "@/lib/semantic-scholar";
+
+type SemanticScholarExternalIds = {
+  ArXiv?: string;
+  DOI?: string;
+};
+
+type SemanticScholarPaper = {
+  paperId?: string;
+  title?: string;
+  citationCount?: number;
+  externalIds?: SemanticScholarExternalIds | null;
+};
+
+type SemanticScholarLookup = SemanticScholarPaper & {
+  references?: Array<SemanticScholarPaper | { citedPaper?: SemanticScholarPaper | null } | null>;
+};
 
 function decodeXml(value: string) {
   return value
@@ -30,12 +47,80 @@ function extractArxivId(rawUrl: string) {
   }
 }
 
+function withoutVersion(arxivId: string) {
+  return arxivId.replace(/v\d+$/i, "");
+}
+
+function dateFromArxivId(arxivId: string) {
+  const id = withoutVersion(arxivId);
+  const match = id.match(/^(\d{2})(\d{2})\./) ?? id.match(/\/(\d{2})(\d{2})\d{3}$/);
+  if (!match) return null;
+  const shortYear = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return null;
+  return { year: shortYear >= 91 ? 1900 + shortYear : 2000 + shortYear, month };
+}
+
+async function fetchCitationMetadata(arxivId: string) {
+  const fields = [
+    "paperId",
+    "title",
+    "externalIds",
+    "citationCount",
+    "references.paperId",
+    "references.title",
+    "references.externalIds",
+  ].join(",");
+
+  try {
+    const response = await semanticScholarFetch(
+      `https://api.semanticscholar.org/graph/v1/paper/ARXIV:${encodeURIComponent(withoutVersion(arxivId))}?fields=${encodeURIComponent(fields)}`,
+      { headers: semanticScholarHeaders(), cache: "no-store", signal: AbortSignal.timeout(12_000) },
+    );
+
+    if (!response.ok) {
+      const reason = response.status === 429
+        ? "Semantic Scholar rate limit reached. Please try again shortly."
+        : "Citation data is not available from Semantic Scholar yet.";
+      return { status: "unavailable" as const, provider: "semantic-scholar" as const, references: [], message: reason };
+    }
+
+    const data = await response.json() as SemanticScholarLookup;
+    const references = (data.references ?? [])
+      .map((item) => item && "citedPaper" in item ? item.citedPaper : item)
+      .filter((paper): paper is SemanticScholarPaper => Boolean(paper?.paperId || paper?.externalIds?.ArXiv || paper?.externalIds?.DOI))
+      .map((paper) => ({
+        title: paper.title?.trim() ?? "",
+        semanticScholarId: paper.paperId ?? "",
+        arxivId: paper.externalIds?.ArXiv ? withoutVersion(paper.externalIds.ArXiv) : "",
+        doi: paper.externalIds?.DOI?.toLowerCase() ?? "",
+      }));
+
+    return {
+      status: "loaded" as const,
+      provider: "semantic-scholar" as const,
+      semanticScholarId: data.paperId ?? "",
+      arxivId: data.externalIds?.ArXiv ? withoutVersion(data.externalIds.ArXiv) : withoutVersion(arxivId),
+      doi: data.externalIds?.DOI?.toLowerCase() ?? "",
+      citationCount: data.citationCount ?? 0,
+      references,
+    };
+  } catch {
+    return {
+      status: "unavailable" as const,
+      provider: "semantic-scholar" as const,
+      references: [],
+      message: "Could not connect to Semantic Scholar, so the paper was loaded without citation data.",
+    };
+  }
+}
+
 export async function GET(request: NextRequest) {
   const rawUrl = request.nextUrl.searchParams.get("url") ?? "";
   const arxivId = extractArxivId(rawUrl);
 
   if (!arxivId) {
-    return NextResponse.json({ error: "올바른 arXiv abstract 또는 PDF 주소를 입력해주세요." }, { status: 400 });
+    return NextResponse.json({ error: "Enter a valid arXiv abstract or PDF URL." }, { status: 400 });
   }
 
   try {
@@ -48,7 +133,7 @@ export async function GET(request: NextRequest) {
     const xml = await response.text();
     const entry = xml.match(/<entry>([\s\S]*?)<\/entry>/i)?.[1];
     if (!entry) {
-      return NextResponse.json({ error: "해당 arXiv 논문을 찾지 못했습니다." }, { status: 404 });
+      return NextResponse.json({ error: "The arXiv paper was not found." }, { status: 404 });
     }
 
     const title = tag(entry, "title");
@@ -59,17 +144,23 @@ export async function GET(request: NextRequest) {
     const authors = [...entry.matchAll(/<author>[\s\S]*?<name>([\s\S]*?)<\/name>[\s\S]*?<\/author>/gi)]
       .map((match) => decodeXml(match[1]));
     const canonicalId = tag(entry, "id").split("/abs/")[1] ?? arxivId;
+    const arxivDate = dateFromArxivId(canonicalId);
+    const publishedDate = published ? new Date(published) : null;
+    const citationLookup = await fetchCitationMetadata(canonicalId);
 
     return NextResponse.json({
       arxiv: `https://arxiv.org/abs/${canonicalId}`,
+      arxivId: withoutVersion(canonicalId),
       pdf: `https://arxiv.org/pdf/${canonicalId}`,
       title,
       authors: authors.join(", "),
       abstract,
-      year: published ? String(new Date(published).getUTCFullYear()) : "",
+      year: String(arxivDate?.year ?? publishedDate?.getUTCFullYear() ?? ""),
+      month: String(arxivDate?.month ?? (publishedDate ? publishedDate.getUTCMonth() + 1 : "")),
       venue: journalRef || `arXiv · ${primaryCategory}`,
+      citationLookup,
     });
   } catch {
-    return NextResponse.json({ error: "지금은 arXiv와 연결할 수 없습니다. 잠시 후 다시 시도해주세요." }, { status: 502 });
+    return NextResponse.json({ error: "Could not connect to arXiv. Please try again shortly." }, { status: 502 });
   }
 }
