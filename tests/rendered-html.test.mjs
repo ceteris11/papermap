@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { buildSelectedCitationHierarchy } from "../lib/citation-hierarchy.ts";
+import { compareCitationTrackerCandidates } from "../lib/citation-tracker-sort.ts";
 
 const root = new URL("../", import.meta.url);
 
 test("stores Papermap data through local database API routes", async () => {
-  const [page, layout, stylesheet, arxivRoute, libraryRoute, notesRoute, semanticScholarRoute, schema, hosting, semanticScholar] = await Promise.all([
+  const [page, layout, stylesheet, arxivRoute, libraryRoute, notesRoute, semanticScholarRoute, citationTrackerRoute, citationTrackerDatabase, schema, hosting, semanticScholar] = await Promise.all([
     readFile(new URL("app/page.tsx", root), "utf8"),
     readFile(new URL("app/layout.tsx", root), "utf8"),
     readFile(new URL("app/globals.css", root), "utf8"),
@@ -14,6 +15,8 @@ test("stores Papermap data through local database API routes", async () => {
     readFile(new URL("app/api/library/route.ts", root), "utf8"),
     readFile(new URL("app/api/notes/route.ts", root), "utf8"),
     readFile(new URL("app/api/semantic-scholar/route.ts", root), "utf8"),
+    readFile(new URL("app/api/citation-tracker/route.ts", root), "utf8"),
+    readFile(new URL("db/citation-tracker.ts", root), "utf8"),
     readFile(new URL("db/schema.ts", root), "utf8"),
     readFile(new URL(".openai/hosting.json", root), "utf8"),
     readFile(new URL("lib/semantic-scholar.ts", root), "utf8"),
@@ -25,6 +28,13 @@ test("stores Papermap data through local database API routes", async () => {
   assert.match(page, /className="delete-project-button"/);
   assert.match(page, /buildPaperRecommendations/);
   assert.match(page, /className="recommendation-list"/);
+  assert.match(page, /type ActiveView = "graph" \| "library" \| "recommendations" \| "tracker"/);
+  assert.match(page, /className="nav-new-badge">NEW/);
+  assert.match(page, /className="tracker-list"/);
+  assert.match(page, /Save & check citations/);
+  assert.match(page, /compareCitationTrackerCandidates/);
+  assert.match(page, /\["high", "medium", "low"\]/);
+  assert.match(page, /openRecommendedPaper\(candidate\)/);
   assert.match(page, /function semanticScholarPaperId/);
   assert.match(page, /match\?\.\[1\] \?\? ""/);
   assert.match(page, /fetch\(`\/api\/semantic-scholar\?paperId=/);
@@ -81,17 +91,44 @@ test("stores Papermap data through local database API routes", async () => {
   assert.match(semanticScholarRoute, /semanticScholarFetch/);
   assert.match(semanticScholarRoute, /references\.paperId/);
   assert.match(semanticScholarRoute, /citationLookup/);
+  assert.match(citationTrackerRoute, /TRACKER_REFRESH_INTERVAL_MS = 24 \* 60 \* 60 \* 1_000/);
+  assert.match(citationTrackerRoute, /\/citations\?fields=/);
+  assert.match(citationTrackerRoute, /MAX_CITATIONS_PER_TRACKED_PAPER = 5_000/);
+  assert.match(citationTrackerRoute, /export async function PATCH/);
+  assert.match(citationTrackerDatabase, /firstSeenAt/);
+  assert.match(citationTrackerDatabase, /markCitationTrackerViewed/);
   assert.match(schema, /sqliteTable\("projects"/);
   assert.match(schema, /sqliteTable\("papers"/);
   assert.match(schema, /read: integer\("read"/);
   assert.match(schema, /venueConference: text\("venue_conference"/);
   assert.match(schema, /venueRecognition: text\("venue_recognition"/);
   assert.match(schema, /sqliteTable\("notes"/);
+  assert.match(schema, /sqliteTable\("citation_trackers"/);
   assert.match(semanticScholar, /MIN_REQUEST_INTERVAL_MS = 1_100/);
   assert.match(semanticScholar, /MAX_RATE_LIMIT_RETRIES = 3/);
   assert.match(semanticScholar, /response\.status !== 429/);
   assert.match(semanticScholar, /requestQueue/);
   assert.equal(JSON.parse(hosting).d1, "DB");
+});
+
+test("sorts citation tracker candidates by rating status, relevance, and tracked citation count", () => {
+  const candidates = [
+    { title: "Low", relevance: "low", citedTrackedPaperCount: 9, firstSeenAt: "2026-08-10T00:00:00.000Z" },
+    { title: "Unrated one", relevance: null, citedTrackedPaperCount: 1, firstSeenAt: "2026-08-11T00:00:00.000Z" },
+    { title: "High one", relevance: "high", citedTrackedPaperCount: 1, firstSeenAt: "2026-08-10T00:00:00.000Z" },
+    { title: "Medium", relevance: "medium", citedTrackedPaperCount: 8, firstSeenAt: "2026-08-10T00:00:00.000Z" },
+    { title: "High three", relevance: "high", citedTrackedPaperCount: 3, firstSeenAt: "2026-08-09T00:00:00.000Z" },
+    { title: "Unrated four", relevance: null, citedTrackedPaperCount: 4, firstSeenAt: "2026-08-09T00:00:00.000Z" },
+  ];
+
+  assert.deepEqual(candidates.sort(compareCitationTrackerCandidates).map((candidate) => candidate.title), [
+    "Unrated four",
+    "Unrated one",
+    "High three",
+    "High one",
+    "Medium",
+    "Low",
+  ]);
 });
 
 test("builds hierarchy from the selected paper and keeps only adjacent levels", () => {

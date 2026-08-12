@@ -89,6 +89,7 @@ export async function ensureLibrarySchema() {
     db.prepare("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0)"),
     db.prepare("CREATE TABLE IF NOT EXISTS papers (id TEXT PRIMARY KEY NOT NULL, short_title TEXT NOT NULL, title TEXT NOT NULL, authors TEXT NOT NULL, year INTEGER NOT NULL, month INTEGER NOT NULL, venue TEXT NOT NULL, venue_conference TEXT, venue_year INTEGER, venue_recognition TEXT, abstract TEXT NOT NULL, arxiv TEXT NOT NULL, pdf TEXT NOT NULL, citations INTEGER NOT NULL DEFAULT 0, x INTEGER NOT NULL DEFAULT 0, y INTEGER NOT NULL DEFAULT 0, accent TEXT NOT NULL, project_id TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0, custom INTEGER NOT NULL DEFAULT 0, semantic_scholar_id TEXT, arxiv_id TEXT, doi TEXT, references_json TEXT NOT NULL DEFAULT '[]', citation_lookup_status TEXT, sort_order INTEGER NOT NULL DEFAULT 0)"),
     db.prepare("CREATE TABLE IF NOT EXISTS notes (paper_id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS citation_trackers (project_id TEXT PRIMARY KEY NOT NULL, tracked_paper_ids_json TEXT NOT NULL DEFAULT '[]', candidates_json TEXT NOT NULL DEFAULT '[]', last_checked_at TEXT, last_viewed_at TEXT, last_error TEXT)"),
   ]);
   const paperColumns = await db.prepare("PRAGMA table_info(papers)").all<{ name: string }>();
   const existingColumns = new Set(paperColumns.results.map((column) => column.name));
@@ -207,6 +208,7 @@ export async function replaceLibrary(projects: StoredProject[], papers: StoredPa
         index,
       )),
     db.prepare("DELETE FROM notes WHERE paper_id NOT IN (SELECT id FROM papers)"),
+    db.prepare("DELETE FROM citation_trackers WHERE project_id NOT IN (SELECT id FROM projects)"),
   ];
   if (markInitialized) {
     statements.push(db.prepare("INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind("initialized", "1"));

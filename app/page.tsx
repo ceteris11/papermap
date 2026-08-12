@@ -2,6 +2,7 @@
 
 import { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import { buildSelectedCitationHierarchy } from "@/lib/citation-hierarchy";
+import { compareCitationTrackerCandidates } from "@/lib/citation-tracker-sort";
 
 type Project = {
   id: string;
@@ -20,6 +21,43 @@ type PaperRecommendation = PaperReference & {
   citedByCount: number;
   citingPaperTitles: string[];
 };
+
+type TrackerRelevance = "high" | "medium" | "low";
+
+type TrackerCandidate = PaperReference & {
+  authors: string;
+  year: number | null;
+  venue: string;
+  url: string;
+  citationCount: number;
+  trackedPaperIds: string[];
+  relevance: TrackerRelevance | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  citedTrackedPaperCount: number;
+  trackedPaperTitles: string[];
+  isNew: boolean;
+};
+
+type CitationTrackerResponse = {
+  projectId: string;
+  trackedPapers: Array<{
+    paperId: string;
+    title: string;
+    shortTitle: string;
+    semanticScholarId: string;
+  }>;
+  candidates: TrackerCandidate[];
+  lastCheckedAt: string | null;
+  lastViewedAt: string | null;
+  lastError: string | null;
+  newCount: number;
+  refreshed?: boolean;
+  nextCheckAt?: string | null;
+  error?: string;
+};
+
+type ActiveView = "graph" | "library" | "recommendations" | "tracker";
 
 type CitationLookup = {
   status: "loaded" | "unavailable";
@@ -110,6 +148,16 @@ const LEGACY_STORAGE_KEYS = [
 ];
 
 const NOTE_SAVE_DEBOUNCE_MS = 1_000;
+
+const EMPTY_TRACKER_STATE: CitationTrackerResponse = {
+  projectId: "",
+  trackedPapers: [],
+  candidates: [],
+  lastCheckedAt: null,
+  lastViewedAt: null,
+  lastError: null,
+  newCount: 0,
+};
 
 const INITIAL_PROJECTS: Project[] = [
   { id: "foundation", name: "Foundation Models", color: "#5967D8" },
@@ -665,7 +713,7 @@ export default function Home() {
   const [projects, setProjects] = useState<Project[]>(INITIAL_PROJECTS);
   const [scopeId, setScopeId] = useState("foundation");
   const [selectedId, setSelectedId] = useState("attention");
-  const [activeView, setActiveView] = useState<"graph" | "library" | "recommendations">("graph");
+  const [activeView, setActiveView] = useState<ActiveView>("graph");
   const [query, setQuery] = useState("");
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [detailOpen, setDetailOpen] = useState(true);
@@ -685,6 +733,10 @@ export default function Home() {
   const [toast, setToast] = useState("");
   const [isPanning, setIsPanning] = useState(false);
   const [databaseStatus, setDatabaseStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [trackerState, setTrackerState] = useState<CitationTrackerResponse>(EMPTY_TRACKER_STATE);
+  const [trackerStatus, setTrackerStatus] = useState<"idle" | "loading" | "checking" | "saving" | "error">("idle");
+  const [trackerModalOpen, setTrackerModalOpen] = useState(false);
+  const [trackerDraftPaperIds, setTrackerDraftPaperIds] = useState<string[]>([]);
   const graphViewportRef = useRef<HTMLDivElement>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const detailPanelRef = useRef<HTMLElement>(null);
@@ -797,6 +849,59 @@ export default function Home() {
   const visibleRecommendations = recommendations.filter((paper) =>
     !normalizedQuery || `${paper.title} ${paper.doi} ${paper.arxivId}`.toLowerCase().includes(normalizedQuery),
   );
+  const currentTrackerState = trackerState.projectId === resolvedScopeId ? trackerState : EMPTY_TRACKER_STATE;
+  const trackerNewCount = currentTrackerState.newCount;
+  const visibleTrackerCandidates = useMemo(() => {
+    const registeredCandidates = currentTrackerState.candidates.filter((candidate) =>
+      !papers.some((paper) => paperMatchesReference(paper, candidate)),
+    );
+    const filtered = registeredCandidates.filter((candidate) =>
+      !normalizedQuery || `${candidate.title} ${candidate.authors} ${candidate.venue} ${candidate.doi} ${candidate.arxivId}`.toLowerCase().includes(normalizedQuery),
+    );
+    return [...filtered].sort(compareCitationTrackerCandidates);
+  }, [currentTrackerState.candidates, normalizedQuery, papers]);
+
+  useEffect(() => {
+    if (databaseStatus !== "ready" || !resolvedScopeId || (activeView !== "graph" && activeView !== "tracker")) return;
+    let cancelled = false;
+
+    async function loadTracker() {
+      const isMapCheck = activeView === "graph";
+      setTrackerStatus(isMapCheck ? "checking" : "loading");
+      try {
+        const response = await fetch(isMapCheck
+          ? "/api/citation-tracker"
+          : `/api/citation-tracker?projectId=${encodeURIComponent(resolvedScopeId)}`, {
+          ...(isMapCheck ? {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "refresh", projectId: resolvedScopeId }),
+          } : {}),
+          cache: "no-store",
+        });
+        const data = await response.json() as CitationTrackerResponse;
+        if (!response.ok) throw new Error(data.error || "Failed to load the citation tracker.");
+        if (cancelled) return;
+        setTrackerState(isMapCheck ? data : { ...data, newCount: 0 });
+        setTrackerStatus("idle");
+
+        if (!isMapCheck && data.newCount > 0) {
+          void fetch("/api/citation-tracker", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "viewed", projectId: resolvedScopeId }),
+          });
+        }
+      } catch (error) {
+        if (cancelled) return;
+        setTrackerStatus("error");
+        if (activeView === "tracker") setToast(error instanceof Error ? error.message : "Failed to load the citation tracker.");
+      }
+    }
+
+    void loadTracker();
+    return () => { cancelled = true; };
+  }, [activeView, databaseStatus, resolvedScopeId]);
 
   function selectPaper(id: string) {
     setSelectedId(id);
@@ -811,9 +916,9 @@ export default function Home() {
     setDetailOpen(Boolean(firstPaper));
   }
 
-  function changeView(view: "graph" | "library" | "recommendations") {
+  function changeView(view: ActiveView) {
     setActiveView(view);
-    setDetailOpen(view === "recommendations" ? false : Boolean(selected));
+    setDetailOpen(view === "graph" || view === "library" ? Boolean(selected) : false);
   }
 
   function startMapPan(event: ReactPointerEvent<HTMLDivElement>) {
@@ -928,7 +1033,7 @@ export default function Home() {
     setModalOpen(true);
   }
 
-  function openRecommendedPaper(recommendation: PaperRecommendation) {
+  function openRecommendedPaper(recommendation: PaperReference) {
     const arxivId = normalizeArxivId(recommendation.arxivId);
     const paperUrl = arxivId
       ? `https://arxiv.org/abs/${arxivId}`
@@ -948,6 +1053,78 @@ export default function Home() {
     setArxivMessage("");
     setPendingCitationLookup(null);
     setModalOpen(true);
+  }
+
+  function openTrackerManager() {
+    setTrackerDraftPaperIds(currentTrackerState.trackedPapers.map((paper) => paper.paperId));
+    setTrackerModalOpen(true);
+  }
+
+  function toggleTrackerDraftPaper(paperId: string) {
+    setTrackerDraftPaperIds((current) => current.includes(paperId)
+      ? current.filter((id) => id !== paperId)
+      : [...current, paperId]);
+  }
+
+  async function saveTrackerSelection(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setTrackerStatus("saving");
+    try {
+      const saveResponse = await fetch("/api/citation-tracker", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: resolvedScopeId, paperIds: trackerDraftPaperIds }),
+      });
+      const saved = await saveResponse.json() as CitationTrackerResponse;
+      if (!saveResponse.ok) throw new Error(saved.error || "Failed to save tracked papers.");
+
+      const refreshResponse = await fetch("/api/citation-tracker", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "refresh", projectId: resolvedScopeId }),
+      });
+      const refreshed = await refreshResponse.json() as CitationTrackerResponse;
+      if (!refreshResponse.ok) throw new Error(refreshed.error || "Failed to check citing papers.");
+      setTrackerState({ ...refreshed, newCount: 0 });
+      setTrackerStatus("idle");
+      setTrackerModalOpen(false);
+      if (refreshed.newCount > 0) {
+        void fetch("/api/citation-tracker", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "viewed", projectId: resolvedScopeId }),
+        });
+      }
+      setToast(trackerDraftPaperIds.length
+        ? `Tracking ${trackerDraftPaperIds.length} paper${trackerDraftPaperIds.length === 1 ? "" : "s"}. Citation updates are checked once per day.`
+        : "Citation tracking cleared for this project.");
+      window.setTimeout(() => setToast(""), 2600);
+    } catch (error) {
+      setTrackerStatus("error");
+      setToast(error instanceof Error ? error.message : "Failed to save tracked papers.");
+    }
+  }
+
+  async function setTrackerRelevance(semanticScholarId: string, relevance: TrackerRelevance) {
+    const previous = trackerState;
+    setTrackerState((current) => ({
+      ...current,
+      candidates: current.candidates.map((candidate) => candidate.semanticScholarId === semanticScholarId
+        ? { ...candidate, relevance }
+        : candidate),
+    }));
+    try {
+      const response = await fetch("/api/citation-tracker", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "relevance", projectId: resolvedScopeId, semanticScholarId, relevance }),
+      });
+      const data = await response.json() as CitationTrackerResponse;
+      if (!response.ok) throw new Error(data.error || "Failed to save relevance.");
+    } catch (error) {
+      setTrackerState(previous);
+      setToast(error instanceof Error ? error.message : "Failed to save relevance.");
+    }
   }
 
   function updateDraft(field: keyof PaperDraft, value: string) {
@@ -1366,6 +1543,10 @@ export default function Home() {
           <button className={activeView === "recommendations" ? "active" : ""} onClick={() => changeView("recommendations")} aria-label="Paper recommendations" title="Paper recommendations">
             <span className="nav-glyph recommend-glyph">✦</span>
           </button>
+          <button className={activeView === "tracker" ? "active" : ""} onClick={() => changeView("tracker")} aria-label="Citation tracker" title="Citation tracker">
+            <span className="nav-glyph tracker-glyph">◎</span>
+            {trackerNewCount > 0 && <span className="nav-new-badge">NEW</span>}
+          </button>
         </nav>
         <button className="avatar" aria-label="Profile">SW</button>
       </aside>
@@ -1402,25 +1583,34 @@ export default function Home() {
 
         <div
           ref={workspaceRef}
-          className={`workspace ${detailOpen && activeView !== "recommendations" ? "with-detail" : ""} ${isResizingDetail ? "is-resizing-detail" : ""}`}
+          className={`workspace ${detailOpen && (activeView === "graph" || activeView === "library") ? "with-detail" : ""} ${isResizingDetail ? "is-resizing-detail" : ""}`}
           style={{ "--detail-panel-width": `${detailPanelWidth}px` } as CSSProperties}
         >
           <section className="content-pane">
             <div className="content-header">
               <div>
-                <h1>{activeView === "recommendations" ? "Paper recommendations" : activeView === "graph" ? "Citation map" : "Project papers"}</h1>
-                <p>{activeView === "recommendations"
+                <h1>{activeView === "tracker" ? "Citation tracker" : activeView === "recommendations" ? "Paper recommendations" : activeView === "graph" ? "Citation map" : "Project papers"}</h1>
+                <p>{activeView === "tracker"
+                  ? `Track selected ${currentProject?.name ?? "project"} papers and review new work that cites them.`
+                  : activeView === "recommendations"
                   ? `References cited by ${currentProject?.name ?? "this project"}, ranked by the number of papers in this project that cite them.`
                   : activeView === "graph" ? `Explore ${currentProject?.name ?? "this project"} papers in publication order. Drag the empty canvas to pan.` : `View every paper saved in ${currentProject?.name ?? "this project"}.`}</p>
               </div>
-              <div className="map-stats">
-                <span>{activeView === "recommendations" ? `${recommendations.length} recommendations` : `${scopedPapers.length} papers`}</span>
-                <i />
-                <span>{activeView === "recommendations"
-                  ? `${recommendations.filter((paper) => normalizeArxivId(paper.arxivId)).length} arXiv links`
-                  : hierarchicalView && activeView === "graph"
-                    ? `${displayEdges.length} hierarchy links`
-                    : `${scopedEdges.length} citations`}</span>
+              <div className="content-header-actions">
+                <div className="map-stats">
+                  <span>{activeView === "tracker"
+                    ? `${visibleTrackerCandidates.length} citing papers`
+                    : activeView === "recommendations" ? `${recommendations.length} recommendations` : `${scopedPapers.length} papers`}</span>
+                  <i />
+                  <span>{activeView === "tracker"
+                    ? `${currentTrackerState.trackedPapers.length} tracked`
+                    : activeView === "recommendations"
+                      ? `${recommendations.filter((paper) => normalizeArxivId(paper.arxivId)).length} arXiv links`
+                      : hierarchicalView && activeView === "graph"
+                        ? `${displayEdges.length} hierarchy links`
+                        : `${scopedEdges.length} citations`}</span>
+                </div>
+                {activeView === "tracker" && <button className="tracker-manage-button" onClick={openTrackerManager}>Track papers</button>}
               </div>
             </div>
 
@@ -1495,7 +1685,7 @@ export default function Home() {
                   </button>
                 ))}
               </div>
-            ) : (
+            ) : activeView === "recommendations" ? (
               <div className="recommendation-list">
                 {visibleRecommendations.map((recommendation, index) => {
                   const arxivId = normalizeArxivId(recommendation.arxivId);
@@ -1531,10 +1721,88 @@ export default function Home() {
                   </div>
                 )}
               </div>
+            ) : (
+              <div className="tracker-view">
+                <div className={`tracker-statusline ${trackerStatus === "checking" || trackerStatus === "loading" ? "is-checking" : ""}`}>
+                  <i />
+                  <span>
+                    <strong>{trackerStatus === "checking" ? "Checking Semantic Scholar…" : "Daily citation check"}</strong>
+                    <small>{currentTrackerState.lastCheckedAt
+                      ? `Last checked ${new Date(currentTrackerState.lastCheckedAt).toLocaleString()} · Checked when Citation Map opens, at most once every 24 hours.`
+                      : "Checks automatically when Citation Map opens, at most once every 24 hours."}</small>
+                  </span>
+                  {currentTrackerState.lastError && <b title={currentTrackerState.lastError}>Last check was incomplete</b>}
+                </div>
+
+                <div className="tracker-list">
+                  {visibleTrackerCandidates.map((candidate) => {
+                    const arxivId = normalizeArxivId(candidate.arxivId);
+                    const arxivUrl = arxivId ? `https://arxiv.org/abs/${arxivId}` : "";
+                    const semanticScholarUrl = `https://www.semanticscholar.org/paper/${candidate.semanticScholarId}`;
+                    return (
+                      <article className={`tracker-card ${candidate.isNew ? "is-new" : ""}`} key={candidate.semanticScholarId}>
+                        <div className="tracker-copy">
+                          <div className="tracker-tags">
+                            {candidate.isNew && <span className="tracker-new-tag">NEW</span>}
+                            {candidate.year && <span>{candidate.year}</span>}
+                            {candidate.venue && <span>{candidate.venue}</span>}
+                          </div>
+                          <h2>{candidate.title}</h2>
+                          <p>{candidate.authors || "Authors not listed"}</p>
+                          <div className="tracker-sources">
+                            <b>Cites {candidate.citedTrackedPaperCount} tracked paper{candidate.citedTrackedPaperCount === 1 ? "" : "s"}</b>
+                            <span>{candidate.trackedPaperTitles.join(" · ")}</span>
+                          </div>
+                        </div>
+                        <div className="tracker-count">
+                          <strong>{candidate.citedTrackedPaperCount}</strong>
+                          <span>TRACKED<br />CITATIONS</span>
+                        </div>
+                        <div className="relevance-picker" aria-label={`${candidate.title} relevance`}>
+                          <span>RELEVANCE</span>
+                          <div>
+                            {(["high", "medium", "low"] as TrackerRelevance[]).map((relevance) => (
+                              <button
+                                type="button"
+                                key={relevance}
+                                className={`${relevance} ${candidate.relevance === relevance ? "active" : ""}`}
+                                onClick={() => void setTrackerRelevance(candidate.semanticScholarId, relevance)}
+                                aria-pressed={candidate.relevance === relevance}
+                              >
+                                {relevance === "high" ? "High" : relevance === "medium" ? "Medium" : "Low"}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="tracker-actions">
+                          <a href={arxivUrl || semanticScholarUrl} target="_blank" rel="noreferrer">{arxivUrl ? "arXiv" : "Semantic Scholar"} ↗</a>
+                          <button onClick={() => openRecommendedPaper(candidate)}>Add to project</button>
+                        </div>
+                      </article>
+                    );
+                  })}
+
+                  {!currentTrackerState.trackedPapers.length && trackerStatus !== "loading" && (
+                    <div className="recommendation-empty tracker-empty">
+                      <span>◎</span>
+                      <h2>Choose papers to track</h2>
+                      <p>Select papers from this project. Papermap will look for new papers that cite them.</p>
+                      <button onClick={openTrackerManager}>Track papers</button>
+                    </div>
+                  )}
+                  {currentTrackerState.trackedPapers.length > 0 && !visibleTrackerCandidates.length && trackerStatus !== "loading" && (
+                    <div className="recommendation-empty tracker-empty">
+                      <span>✓</span>
+                      <h2>{query ? "No matching citing papers" : "No citing papers found yet"}</h2>
+                      <p>{query ? "Try a different search." : "Papermap will check again the next time Citation Map opens after 24 hours."}</p>
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
           </section>
 
-          {activeView !== "recommendations" && detailOpen && selected && (
+          {(activeView === "graph" || activeView === "library") && detailOpen && selected && (
             <button
               type="button"
               className="detail-resizer"
@@ -1554,7 +1822,7 @@ export default function Home() {
             />
           )}
 
-          {activeView !== "recommendations" && detailOpen && selected && (
+          {(activeView === "graph" || activeView === "library") && detailOpen && selected && (
             <aside ref={detailPanelRef} id="paper-detail-panel" className="detail-panel" aria-label="Selected paper details">
               <div className="detail-topline">
                 <button
@@ -1659,7 +1927,7 @@ export default function Home() {
         </div>
       </section>
 
-      {activeView !== "recommendations" && !detailOpen && selected && <button className="reopen-detail" onClick={() => setDetailOpen(true)}>Open selected paper <span>›</span></button>}
+      {(activeView === "graph" || activeView === "library") && !detailOpen && selected && <button className="reopen-detail" onClick={() => setDetailOpen(true)}>Open selected paper <span>›</span></button>}
 
       {modalOpen && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) setModalOpen(false); }}>
@@ -1694,6 +1962,45 @@ export default function Home() {
             <label><span>Project name</span><input name="projectName" required autoFocus placeholder="e.g. Retrieval-Augmented Generation" /></label>
             <div className="project-preview"><i /><span><strong>New citation map</strong><small>Connections will appear here as you add papers.</small></span></div>
             <div className="modal-actions"><button type="button" onClick={() => setProjectModalOpen(false)}>Cancel</button><button type="submit">Create project</button></div>
+          </form>
+        </div>
+      )}
+
+      {trackerModalOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) setTrackerModalOpen(false); }}>
+          <form className="tracker-modal" onSubmit={saveTrackerSelection}>
+            <div className="modal-heading">
+              <div><span className="eyebrow">CITATION TRACKER</span><h2>Choose papers to track</h2><p>Select papers from {currentProject?.name ?? "this project"}. Only papers linked to Semantic Scholar can be tracked.</p></div>
+              <button type="button" onClick={() => setTrackerModalOpen(false)} aria-label="Close">×</button>
+            </div>
+            <div className="tracker-paper-picker">
+              {scopedPapers.map((paper) => {
+                const canTrack = Boolean(paper.semanticScholarId);
+                const checked = trackerDraftPaperIds.includes(paper.id);
+                return (
+                  <label key={paper.id} className={`${checked ? "selected" : ""} ${!canTrack ? "disabled" : ""}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!canTrack}
+                      onChange={() => toggleTrackerDraftPaper(paper.id)}
+                    />
+                    <i style={{ background: paper.accent }}>{initials(paper.title)}</i>
+                    <span><strong>{paper.shortTitle}</strong><small>{canTrack ? `${formatPaperDate(paper)} · ${primaryVenue(paper)}` : "Add this paper again from arXiv or Semantic Scholar to enable tracking"}</small></span>
+                    <b>{checked ? "✓" : ""}</b>
+                  </label>
+                );
+              })}
+              {!scopedPapers.length && <p className="tracker-picker-empty">Add papers to this project before setting up citation tracking.</p>}
+            </div>
+            <div className="tracker-selection-summary">
+              <strong>{trackerDraftPaperIds.length}</strong>
+              <span>paper{trackerDraftPaperIds.length === 1 ? "" : "s"} selected</span>
+            </div>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setTrackerModalOpen(false)}>Cancel</button>
+              <button type="submit" disabled={trackerStatus === "saving"}>{trackerStatus === "saving" ? "Saving & checking…" : "Save & check citations"}</button>
+            </div>
           </form>
         </div>
       )}

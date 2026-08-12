@@ -46,3 +46,12 @@ export const notes = sqliteTable("notes", {
   content: text("content").notNull().default(""),
   updatedAt: text("updated_at").notNull(),
 });
+
+export const citationTrackers = sqliteTable("citation_trackers", {
+  projectId: text("project_id").primaryKey(),
+  trackedPaperIdsJson: text("tracked_paper_ids_json").notNull().default("[]"),
+  candidatesJson: text("candidates_json").notNull().default("[]"),
+  lastCheckedAt: text("last_checked_at"),
+  lastViewedAt: text("last_viewed_at"),
+  lastError: text("last_error"),
+});
